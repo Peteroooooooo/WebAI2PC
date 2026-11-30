@@ -1,0 +1,941 @@
+<!doctype html>
+<html lang="zh-CN" data-style-pack="warm-paper">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>授权连接 · WebAI2PC 本地控制台</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #F7F6F2;
+      --surface-glass: rgba(255, 255, 255, 0.94);
+      --surface-solid: #FFFFFF;
+      --surface-subtle: #EFECE4;
+      --border-hairline: #E2DFD5;
+      --border-input: #CFCBC0;
+      --text: #14181F;
+      --text-secondary: #3E4552;
+      --muted: #5F6775;
+      --brand: #1F6E58;
+      --brand-hover: #175644;
+      --on-brand: #FFFFFF;
+      --brand-soft: rgba(31, 110, 88, 0.09);
+      --brand-border: rgba(31, 110, 88, 0.28);
+      --amber: #E9A820;
+      --amber-soft: rgba(233, 168, 32, 0.14);
+      --amber-border: rgba(217, 119, 6, 0.32);
+      --amber-text: #92400E;
+      --green: #10A37F;
+      --red: #DC2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0E1116;
+        --surface-glass: rgba(22, 27, 34, 0.95);
+        --surface-solid: #161B22;
+        --surface-subtle: #0B0E13;
+        --border-hairline: #262C36;
+        --border-input: #363E4B;
+        --text: #F0F6FC;
+        --text-secondary: #C9D1D9;
+        --muted: #8B949E;
+        --brand: #34A080;
+        --brand-hover: #44B392;
+        --on-brand: #041510;
+        --brand-soft: rgba(52, 160, 128, 0.14);
+        --brand-border: rgba(52, 160, 128, 0.36);
+        --amber: #F4BE4F;
+        --amber-soft: rgba(244, 190, 79, 0.15);
+        --amber-border: rgba(244, 190, 79, 0.34);
+        --amber-text: #FCD34D;
+        --green: #3FB950;
+        --red: #F85149;
+      }
+      :root[data-style-pack="obsidian-emerald"]:not([data-theme="light"]) {
+        --bg: #060B13; --surface-glass: rgba(13, 21, 34, 0.95); --surface-solid: #0D1522; --surface-subtle: #05080F;
+        --border-hairline: #1E2D42; --border-input: #2C405E; --text: #F1F5F9; --text-secondary: #CBD5E1; --muted: #94A3B8;
+        --brand: #00E5A3; --brand-hover: #2BF0B5; --on-brand: #031610;
+        --brand-soft: rgba(0, 229, 163, 0.14); --brand-border: rgba(0, 229, 163, 0.34); --amber: #38BDF8;
+      }
+      :root[data-style-pack="cupertino-frost"]:not([data-theme="light"]) {
+        --bg: #1C1C1E; --surface-glass: rgba(44, 44, 46, 0.94); --surface-solid: #2C2C2E; --surface-subtle: #141416;
+        --border-hairline: #38383A; --border-input: #48484A; --text: #F5F5F7; --text-secondary: #D1D1D6; --muted: #98989D;
+        --brand: #0A84FF; --brand-hover: #409CFF; --on-brand: #031122;
+        --brand-soft: rgba(10, 132, 255, 0.16); --brand-border: rgba(10, 132, 255, 0.36); --amber: #5E5CE6;
+      }
+      :root[data-style-pack="graphite-mono"]:not([data-theme="light"]) {
+        --bg: #09090B; --surface-glass: rgba(20, 20, 23, 0.98); --surface-solid: #141417; --surface-subtle: #050507;
+        --border-hairline: #27272A; --border-input: #3F3F46; --text: #FAFAFA; --text-secondary: #D4D4D8; --muted: #A1A1AA;
+        --brand: #2563EB; --brand-hover: #3B82F6; --on-brand: #FFFFFF;
+        --brand-soft: rgba(59, 130, 246, 0.16); --brand-border: rgba(59, 130, 246, 0.36); --amber: #818CF8;
+      }
+    }
+    :root[data-theme="dark"] {
+      --bg: #0E1116;
+      --surface-glass: rgba(22, 27, 34, 0.95);
+      --surface-solid: #161B22;
+      --surface-subtle: #0B0E13;
+      --border-hairline: #262C36;
+      --border-input: #363E4B;
+      --text: #F0F6FC;
+      --text-secondary: #C9D1D9;
+      --muted: #8B949E;
+      --brand: #34A080;
+      --brand-hover: #44B392;
+      --on-brand: #041510;
+      --brand-soft: rgba(52, 160, 128, 0.14);
+      --brand-border: rgba(52, 160, 128, 0.36);
+      --amber: #F4BE4F;
+      --amber-soft: rgba(244, 190, 79, 0.15);
+      --amber-border: rgba(244, 190, 79, 0.34);
+      --amber-text: #FCD34D;
+      --green: #3FB950;
+      --red: #F85149;
+    }
+    :root[data-style-pack="obsidian-emerald"][data-theme="light"],
+    :root[data-style-pack="obsidian-emerald"]:not([data-theme="dark"]) {
+      --bg: #F4F7FB; --surface-glass: rgba(255, 255, 255, 0.95); --surface-solid: #FFFFFF; --surface-subtle: #E8EEF6;
+      --border-hairline: #D8E2EE; --border-input: #BCCBE0; --text: #0B1320; --text-secondary: #334155; --muted: #526277;
+      --brand: #007A52; --brand-hover: #006241; --on-brand: #FFFFFF;
+      --brand-soft: rgba(0, 158, 104, 0.10); --brand-border: rgba(0, 158, 104, 0.28); --amber: #0284C7;
+    }
+    :root[data-style-pack="obsidian-emerald"][data-theme="dark"] {
+      --bg: #060B13; --surface-glass: rgba(13, 21, 34, 0.95); --surface-solid: #0D1522; --surface-subtle: #05080F;
+      --border-hairline: #1E2D42; --border-input: #2C405E; --text: #F1F5F9; --text-secondary: #CBD5E1; --muted: #94A3B8;
+      --brand: #00E5A3; --brand-hover: #2BF0B5; --on-brand: #031610;
+      --brand-soft: rgba(0, 229, 163, 0.14); --brand-border: rgba(0, 229, 163, 0.34); --amber: #38BDF8;
+    }
+    :root[data-style-pack="cupertino-frost"][data-theme="light"],
+    :root[data-style-pack="cupertino-frost"]:not([data-theme="dark"]) {
+      --bg: #F5F5F7; --surface-glass: rgba(255, 255, 255, 0.92); --surface-solid: #FFFFFF; --surface-subtle: #EBEBF0;
+      --border-hairline: #DCDCE2; --border-input: #C6C6CE; --text: #1D1D1F; --text-secondary: #3A3A3C; --muted: #636366;
+      --brand: #0071E3; --brand-hover: #005BB5; --on-brand: #FFFFFF;
+      --brand-soft: rgba(0, 113, 227, 0.09); --brand-border: rgba(0, 113, 227, 0.26); --amber: #5856D6;
+    }
+    :root[data-style-pack="cupertino-frost"][data-theme="dark"] {
+      --bg: #1C1C1E; --surface-glass: rgba(44, 44, 46, 0.94); --surface-solid: #2C2C2E; --surface-subtle: #141416;
+      --border-hairline: #38383A; --border-input: #48484A; --text: #F5F5F7; --text-secondary: #D1D1D6; --muted: #98989D;
+      --brand: #0A84FF; --brand-hover: #409CFF; --on-brand: #031122;
+      --brand-soft: rgba(10, 132, 255, 0.16); --brand-border: rgba(10, 132, 255, 0.36); --amber: #5E5CE6;
+    }
+    :root[data-style-pack="graphite-mono"][data-theme="light"],
+    :root[data-style-pack="graphite-mono"]:not([data-theme="dark"]) {
+      --bg: #FAFAFA; --surface-glass: rgba(255, 255, 255, 0.98); --surface-solid: #FFFFFF; --surface-subtle: #F1F1F3;
+      --border-hairline: #E4E4E7; --border-input: #D4D4D8; --text: #09090B; --text-secondary: #27272A; --muted: #52525B;
+      --brand: #18181B; --brand-hover: #27272A; --on-brand: #FFFFFF;
+      --brand-soft: rgba(24, 24, 27, 0.07); --brand-border: rgba(24, 24, 27, 0.24); --amber: #4F46E5;
+    }
+    :root[data-style-pack="graphite-mono"][data-theme="dark"] {
+      --bg: #09090B; --surface-glass: rgba(20, 20, 23, 0.98); --surface-solid: #141417; --surface-subtle: #050507;
+      --border-hairline: #27272A; --border-input: #3F3F46; --text: #FAFAFA; --text-secondary: #D4D4D8; --muted: #A1A1AA;
+      --brand: #2563EB; --brand-hover: #3B82F6; --on-brand: #FFFFFF;
+      --brand-soft: rgba(59, 130, 246, 0.16); --brand-border: rgba(59, 130, 246, 0.36); --amber: #818CF8;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      max-width: 100%;
+      overflow-x: clip;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      font-size: 16px;
+      line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell {
+      max-width: 556px;
+      margin: 0 auto;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px 16px;
+    }
+    .card {
+      width: 100%;
+      background: var(--surface-glass);
+      border: 1px solid var(--border-hairline);
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05), 0 12px 28px rgba(0, 0, 0, 0.06);
+    }
+    .header-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .header-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .app-glyph {
+      width: 40px;
+      height: 40px;
+      border-radius: 9px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-hairline);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    h1 {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      line-height: 1.25;
+      margin: 0;
+      color: var(--text);
+    }
+    .brand-kicker {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-top: 1px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      max-width: 100%;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      line-height: 1.35;
+      font-weight: 600;
+      background: var(--brand-soft) !important;
+      color: var(--brand) !important;
+      border: 1px solid var(--brand-border) !important;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .badge[style*="9a3412"],
+    .badge[style*="9A3412"] {
+      background: var(--amber-soft) !important;
+      color: var(--amber-text) !important;
+      border: 1px solid var(--amber-border) !important;
+    }
+    .perm-desc {
+      background: var(--surface-solid);
+      border: 1px solid var(--border-hairline);
+      border-radius: 9px;
+      padding: 9px 12px;
+      margin: 0 0 10px;
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .perm-desc strong {
+      color: var(--text);
+    }
+    .phish-guard {
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 9px 12px;
+      margin: 0 0 10px;
+      font-size: 13px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .phish-guard strong {
+      color: var(--amber-text);
+    }
+    .phish-guard code {
+      font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, Menlo, monospace;
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface-solid);
+      border: 1px solid var(--border-hairline);
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+    .pair {
+      background: var(--surface-subtle);
+      border: 1px dashed var(--border-input);
+      border-radius: 9px;
+      padding: 9px 13px;
+      margin: 0 0 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .pair-meta {
+      min-width: 0;
+      flex: 1 1 200px;
+    }
+    .pair-title-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .pair-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .pair-readonly-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--amber-soft);
+      color: var(--amber-text);
+      border: 1px solid var(--amber-border);
+      white-space: nowrap;
+    }
+    .pair-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .pair-code-val {
+      font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, Menlo, monospace;
+      font-size: 18px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 2.5px;
+      color: var(--text-secondary);
+      background: var(--surface-solid);
+      border: 1px solid var(--border-hairline);
+      border-radius: 7px;
+      padding: 3px 11px;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .opts-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin: 0 0 11px;
+    }
+    .opt-group {
+      border: 1px solid var(--border-hairline);
+      border-radius: 9px;
+      padding: 9px 11px;
+      background: var(--surface-solid);
+      min-width: 0;
+    }
+    .opt-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .opt-choice {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 5px 4px;
+      border-radius: 6px;
+      font-size: 13.5px;
+      line-height: 1.35;
+      color: var(--text);
+      cursor: pointer;
+      transition: background-color 0.14s ease;
+    }
+    .opt-choice:hover {
+      background: var(--brand-soft);
+    }
+    .opt-choice + .opt-choice {
+      border-top: 1px solid var(--border-hairline);
+      padding-top: 6px;
+      margin-top: 3px;
+    }
+    .opt-choice input[type="radio"] {
+      width: 16px;
+      height: 16px;
+      margin: 2px 0 0;
+      flex-shrink: 0;
+      accent-color: var(--brand);
+      cursor: pointer;
+    }
+    .opt-choice-sub {
+      display: block;
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .local-bridge-hero {
+      background: var(--brand-soft);
+      border: 1px solid var(--brand-border);
+      border-radius: 10px;
+      padding: 12px 13px;
+      margin: 0 0 10px;
+    }
+    .local-bridge-btn {
+      font-family: inherit;
+      font-size: 15.5px;
+      font-weight: 700;
+      width: 100%;
+      min-height: 46px;
+      padding: 11px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--brand);
+      background: var(--brand);
+      color: var(--on-brand, #FFFFFF);
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+    }
+    .local-bridge-btn:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+    }
+    .local-bridge-btn.is-submitting,
+    .btn-submit.is-submitting,
+    .btn-dyn-approve.is-submitting {
+      opacity: 0.78;
+      cursor: wait;
+      pointer-events: none;
+    }
+    .local-bridge-caption {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 6px;
+      text-align: center;
+      line-height: 1.4;
+    }
+    .alert {
+      background: rgba(220, 38, 38, 0.09);
+      border: 1px solid rgba(220, 38, 38, 0.28);
+      color: var(--red);
+      padding: 9px 12px;
+      border-radius: 9px;
+      margin: 0 0 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    details.alt-auth-details,
+    details.secondary-bridge-details {
+      border: 1px solid var(--border-hairline);
+      border-radius: 9px;
+      background: var(--surface-solid);
+      margin: 0 0 10px;
+      overflow: hidden;
+    }
+    details.alt-auth-details > summary,
+    details.secondary-bridge-details > summary {
+      list-style: none;
+      padding: 9px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    details.alt-auth-details > summary::-webkit-details-marker,
+    details.secondary-bridge-details > summary::-webkit-details-marker {
+      display: none;
+    }
+    details.alt-auth-details > summary::after,
+    details.secondary-bridge-details > summary::after {
+      content: "展开 ▾";
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--brand);
+      flex-shrink: 0;
+    }
+    details.alt-auth-details[open] > summary,
+    details.secondary-bridge-details[open] > summary {
+      color: var(--text);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    details.alt-auth-details[open] > summary::after,
+    details.secondary-bridge-details[open] > summary::after {
+      content: "收起 ▴";
+      color: var(--muted);
+    }
+    details.alt-auth-details.mobile-primary > summary {
+      cursor: default;
+      border-bottom: 1px solid var(--border-hairline);
+      color: var(--text);
+    }
+    details.alt-auth-details.mobile-primary > summary::after {
+      content: "推荐";
+      color: var(--brand);
+    }
+    .alt-auth-body {
+      padding: 11px 12px;
+    }
+    .dyn-code-section {
+      background: var(--brand-soft);
+      border: 1px solid var(--brand-border);
+      border-radius: 8px;
+      padding: 10px 11px;
+      margin-bottom: 11px;
+    }
+    .pw-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .pw-label {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .pw-hint {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .dyn-code-row {
+      display: flex;
+      gap: 8px;
+    }
+    .pw-wrap {
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+      margin-bottom: 9px;
+    }
+    .pw-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: 100%;
+      min-height: 42px;
+      padding: 9px 12px;
+      border: 1px solid var(--border-input);
+      border-radius: 7px;
+      background: var(--surface-solid);
+      color: var(--text);
+      font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      font-size: 16px;
+      line-height: 1.35;
+      font-variant-numeric: tabular-nums;
+    }
+    .dyn-code-input {
+      letter-spacing: 2px;
+      font-weight: 700;
+    }
+    .pw-input:focus {
+      outline: none;
+      background: var(--surface-solid);
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px var(--brand-soft);
+    }
+    .pw-toggle {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 0 12px;
+      border: 1px solid var(--border-input);
+      border-radius: 7px;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pw-toggle svg {
+      width: 16px;
+      height: 16px;
+    }
+    .btn-dyn-approve {
+      flex-shrink: 0;
+      min-height: 42px;
+      padding: 9px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--brand);
+      background: var(--brand);
+      color: var(--on-brand, #FFFFFF);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-dyn-approve:hover {
+      background: var(--brand-hover);
+    }
+    .decision-row {
+      display: flex;
+      gap: 10px;
+    }
+    .btn-submit {
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 14px;
+      cursor: pointer;
+      min-height: 42px;
+    }
+    .btn-pw-approve {
+      width: 100%;
+      background: var(--brand);
+      color: var(--on-brand, #FFFFFF);
+      border: 1px solid var(--brand);
+      font-weight: 600;
+    }
+    .btn-pw-approve:hover {
+      background: var(--brand-hover);
+      border-color: var(--brand-hover);
+    }
+    button[value="deny"] {
+      width: 100%;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-hairline);
+      font-weight: 600;
+    }
+    button[value="deny"]:hover {
+      filter: brightness(0.96);
+    }
+    @media (max-width: 520px) {
+      .shell {
+        min-height: auto;
+        padding: 12px;
+      }
+      .card {
+        padding: 16px 14px;
+      }
+      .opts-grid {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 8px;
+      }
+      .dyn-code-row {
+        flex-direction: column;
+      }
+      .decision-row {
+        flex-direction: column;
+        gap: 8px;
+      }
+      .btn-submit,
+      .btn-dyn-approve {
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="card">
+      <div class="header-row">
+        <div class="header-brand">
+          <div class="app-glyph" aria-hidden="true">
+            <svg width="32" height="32" viewBox="0 0 64 64" fill="none">
+              <path d="M5 43 A28 11 -22 0 1 59 21" stroke="#94A3B8" stroke-width="2.6" stroke-linecap="round" fill="none" opacity="0.58"/>
+              <rect x="9.5" y="28" width="4.2" height="8" rx="2" fill="var(--amber)"/>
+              <rect x="12" y="18" width="23" height="26" rx="7.2" fill="var(--brand)"/>
+              <ellipse cx="22.5" cy="30.5" rx="2.1" ry="3.2" fill="#FFFFFF"/>
+              <ellipse cx="29.8" cy="30.5" rx="2.8" ry="3.5" fill="#FFFFFF"/>
+              <rect x="38" y="18" width="20" height="26" rx="6" fill="var(--brand)"/>
+              <path d="M43 27.5L47.5 31L43 34.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              <line x1="49.5" y1="34.5" x2="54" y2="34.5" stroke="var(--amber)" stroke-width="2.4" stroke-linecap="round"/>
+              <path d="M59 21 A28 11 -22 0 1 5 43" stroke="#94A3B8" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+              <path d="M12 7.5 Q12 14.5 19 14.5 Q12 14.5 12 21.5 Q12 14.5 5 14.5 Q12 14.5 12 7.5Z" fill="#3B82F6"/>
+              <circle cx="52" cy="15" r="5.6" fill="#10A37F"/>
+              <circle cx="52" cy="15" r="2.1" fill="none" stroke="#FFFFFF" stroke-width="1.35"/>
+            </svg>
+          </div>
+          <div>
+            <h1>授权连接本地工作区</h1>
+            <span class="brand-kicker">WebAI2PC 本地控制台</span>
+          </div>
+        </div>
+        <div class="badge" style="__BADGE_STYLE__">__TIER_LABEL__</div>
+      </div>
+
+      <div class="perm-desc">
+        <strong>__CLIENT_NAME__</strong> 请求连接本机工作区 · <strong>当前权限说明：</strong>__PERMISSION_DESC_ZH__
+      </div>
+
+      <div class="phish-guard" id="consent-phish-guard" role="note">
+        <strong>防代点安全提示 · 回调目标：</strong><code id="consent-callback-target">__CALLBACK_TARGET__</code><br>
+        仅在您本人刚于 Gemini 或 ChatGPT 网页内主动点击连接时确认，切勿点击他人发来的 <code>/consent?ticket=...</code> 授权链接。
+      </div>
+
+      <div class="pair">
+        <div class="pair-meta">
+          <div class="pair-title-row">
+            <span class="pair-title">页面防伪核对码（4 位）</span>
+            <span class="pair-readonly-chip">仅核对 · 无需填写</span>
+          </div>
+          <div class="pair-sub">请肉眼核对此 4 位码与本机 Studio 首页「页面核对码」一致；请勿将此 4 位码填入下方 6 位动态配对码输入框。</div>
+        </div>
+        <strong class="pair-code-val" id="consent-pair-code" title="页面防伪核对码（仅用于肉眼核对，无需输入）">__PAIR_CODE__</strong>
+      </div>
+
+      <form method="post" action="__ACTION_URL__">
+        <input type="hidden" name="ticket" value="__TICKET__">
+        <input type="hidden" name="csrf" value="__CSRF__">
+
+        <div class="opts-grid">
+          <div class="opt-group" role="radiogroup" aria-label="授权权限范围">
+            <div class="opt-title">授权权限范围</div>
+            <label class="opt-choice">
+              <input type="radio" name="grant_scope" value="default" __SCOPE_DEFAULT_ATTRS__>
+              <span>
+                <strong>默认当前工作区</strong>
+                <span class="opt-choice-sub">__SCOPE_DEFAULT_SUB__</span>
+              </span>
+            </label>
+            <label class="opt-choice">
+              <input type="radio" name="grant_scope" value="readonly" __SCOPE_READONLY_ATTRS__>
+              <span>
+                <strong>仅授予只读权限</strong>
+                <span class="opt-choice-sub">禁止修改文件或运行命令</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="opt-group" role="radiogroup" aria-label="授权会话有效期">
+            <div class="opt-title">授权会话有效期</div>
+            <label class="opt-choice">
+              <input type="radio" name="session_ttl" value="30d" __TTL_30D_ATTRS__>
+              <span>
+                <strong>30 天记住设备</strong>
+                <span class="opt-choice-sub">适合主力网页端自动续期</span>
+              </span>
+            </label>
+            <label class="opt-choice">
+              <input type="radio" name="session_ttl" value="2h" __TTL_2H_ATTRS__>
+              <span>
+                <strong>本次 2 小时临时</strong>
+                <span class="opt-choice-sub">到期自动收回连接令牌</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        __ERROR_HTML__
+
+        <!-- COSMOS_LOCAL_QUICK_START -->
+        <div class="local-bridge-hero" id="local-bridge-hero">
+          <button type="submit" class="local-bridge-btn" id="local-bridge-approve-btn" name="auth_mode" value="local_bridge" formnovalidate>
+            本机一键允许连接（免输口令）
+          </button>
+          <div class="local-bridge-caption">在同一台电脑浏览器操作时点击即可通过本机回环确认，零浏览器权限弹窗</div>
+        </div>
+        <!-- COSMOS_LOCAL_QUICK_END -->
+
+        <details class="alt-auth-details" id="alt-auth-details">
+          <summary>异地电脑、手机或云端受控浏览器（如 ChatGPT Work）操作？输入 6 位动态配对码 / 20 位口令</summary>
+          <div class="alt-auth-body">
+            <div class="dyn-code-section">
+              <div class="pw-head">
+                <label class="pw-label" for="consent-dynamic-code">填写 6 位纯数字动态配对码（非上方 4 位核对码）</label>
+                <span class="pw-hint">在 Studio 首页点「复制 6 位码」粘贴</span>
+              </div>
+              <div class="dyn-code-row">
+                <input
+                  id="consent-dynamic-code"
+                  class="pw-input dyn-code-input"
+                  type="text"
+                  name="pair_code"
+                  inputmode="numeric"
+                  maxlength="8"
+                  autocomplete="one-time-code"
+                  placeholder="输入 Studio 首页的 6 位数字配对码"
+                >
+                <button type="submit" class="btn-dyn-approve" id="pair-code-approve-btn" name="auth_mode" value="pair_code" formnovalidate>
+                  验证 6 位码连接
+                </button>
+              </div>
+            </div>
+
+            <div class="pw-head">
+              <label class="pw-label" for="consent-password">或输入 20 位固定备用连接口令（不受跨设备时钟偏差影响）</label>
+              <span class="pw-hint">连字符与大小写可省略</span>
+            </div>
+            <div class="pw-wrap">
+              <input
+                id="consent-password"
+                class="pw-input"
+                type="password"
+                name="password"
+                autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                placeholder="粘贴 20 位连接口令"
+              >
+              <button
+                type="button"
+                id="toggle-password-btn"
+                class="pw-toggle"
+                aria-controls="consent-password"
+                aria-pressed="false"
+                aria-label="显示或隐藏连接口令"
+                title="显示/隐藏口令"
+              >
+                <svg id="eye-icon-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg id="eye-icon-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="display:none">
+                  <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94"></path>
+                  <path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.8 21.8 0 0 1-3.16 4.19"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+                <span id="toggle-password-text">显示</span>
+              </button>
+            </div>
+            <button type="submit" class="btn-submit btn-pw-approve" id="password-approve-btn" name="auth_mode" value="password">
+              验证口令并允许连接
+            </button>
+          </div>
+        </details>
+
+        <!-- COSMOS_MOBILE_BRIDGE_SLOT -->
+
+        <div class="decision-row">
+          <button type="submit" class="btn-submit" name="decision" value="deny" formnovalidate>拒绝连接</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <script nonce="__NONCE__">
+    (function () {
+      try {
+        var sp = localStorage.getItem("webai2pc_style_pack");
+        var th = localStorage.getItem("cosmos_studio_theme") || localStorage.getItem("webai2pc_theme");
+        if (window.location && window.location.search && typeof URLSearchParams === "function") {
+          var qp = new URLSearchParams(window.location.search);
+          if (qp.get("style")) sp = qp.get("style");
+          if (qp.get("theme")) th = qp.get("theme");
+        }
+        if (sp) document.documentElement.setAttribute("data-style-pack", sp);
+        if (th === "light" || th === "dark") document.documentElement.setAttribute("data-theme", th);
+      } catch (e) {}
+
+      var pwInput = document.getElementById("consent-password");
+      var toggleBtn = document.getElementById("toggle-password-btn");
+      var toggleText = document.getElementById("toggle-password-text");
+      var eyeOpen = document.getElementById("eye-icon-open");
+      var eyeClosed = document.getElementById("eye-icon-closed");
+      if (pwInput && toggleBtn) {
+        toggleBtn.addEventListener("click", function () {
+          var showing = pwInput.type === "text";
+          pwInput.type = showing ? "password" : "text";
+          toggleBtn.setAttribute("aria-pressed", showing ? "false" : "true");
+          if (toggleText) {
+            toggleText.textContent = showing ? "显示" : "隐藏";
+          }
+          if (eyeOpen && eyeClosed) {
+            eyeOpen.style.display = showing ? "" : "none";
+            eyeClosed.style.display = showing ? "none" : "";
+          }
+        });
+      }
+
+      var formEl = document.querySelector("form[method='post']") || document.querySelector("form");
+      if (formEl) {
+        var submitBtns = Array.prototype.slice.call(formEl.querySelectorAll("button[type='submit']"));
+        var lastClickedBtn = null;
+        var unlockTimer = null;
+
+        var resetSubmitState = function () {
+          if (unlockTimer) {
+            window.clearTimeout(unlockTimer);
+            unlockTimer = null;
+          }
+          formEl.removeAttribute("data-submitting");
+          formEl.removeAttribute("aria-busy");
+          for (var i = 0; i < submitBtns.length; i++) {
+            var b = submitBtns[i];
+            b.classList.remove("is-submitting");
+            b.removeAttribute("aria-disabled");
+            var orig = b.getAttribute("data-orig-label");
+            if (orig !== null) {
+              b.textContent = orig;
+            }
+          }
+        };
+
+        for (var j = 0; j < submitBtns.length; j++) {
+          (function (btn) {
+            if (btn.getAttribute("data-orig-label") === null) {
+              btn.setAttribute("data-orig-label", btn.textContent || "");
+            }
+            btn.addEventListener("click", function (ev) {
+              if (formEl.getAttribute("data-submitting") === "1") {
+                ev.preventDefault();
+                ev.stopImmediatePropagation();
+                return;
+              }
+              lastClickedBtn = btn;
+            });
+          })(submitBtns[j]);
+        }
+
+        formEl.addEventListener("submit", function (ev) {
+          if (formEl.getAttribute("data-submitting") === "1") {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            return;
+          }
+          var activeBtn = ev.submitter || lastClickedBtn;
+          formEl.setAttribute("data-submitting", "1");
+          formEl.setAttribute("aria-busy", "true");
+          /* Keep submitter.disabled === false so the browser serializes name="auth_mode" value="local_bridge" into POST data. */
+          for (var k = 0; k < submitBtns.length; k++) {
+            submitBtns[k].classList.add("is-submitting");
+            submitBtns[k].setAttribute("aria-disabled", "true");
+          }
+          if (activeBtn && (activeBtn.id === "local-bridge-approve-btn" || activeBtn.value === "local_bridge")) {
+            activeBtn.textContent = "正在通过本机确认连接，请稍候…";
+          }
+          if (unlockTimer) {
+            window.clearTimeout(unlockTimer);
+          }
+          unlockTimer = window.setTimeout(resetSubmitState, 12000);
+        });
+
+        window.addEventListener("pageshow", function () {
+          resetSubmitState();
+        });
+      }
+
+      var alertEl = document.querySelector(".alert");
+      var dynInput = document.getElementById("consent-dynamic-code");
+      if ((dynInput || pwInput) && alertEl) {
+        var det = document.getElementById("alt-auth-details");
+        if (det) {
+          det.open = true;
+        }
+        var alertTxt = alertEl.textContent || "";
+        var focusTarget = alertTxt.indexOf("连接口令不正确") !== -1 && pwInput ? pwInput : (dynInput || pwInput);
+        if (focusTarget) {
+          try {
+            focusTarget.focus({ preventScroll: true });
+          } catch (e) {
+            focusTarget.focus();
+          }
+          if (focusTarget.scrollIntoView) {
+            focusTarget.scrollIntoView({ block: "nearest" });
+          }
+        }
+      }
+    })();
+  </script>
+</body>
+</html>

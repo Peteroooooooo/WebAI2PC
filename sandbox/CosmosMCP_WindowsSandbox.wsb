@@ -1,0 +1,22 @@
+<Configuration>
+  <!--
+    Cosmos MCP Windows Sandbox Configuration
+    Path resolution note (relative to this `sandbox\` directory):
+      1. `..`          -> Unpacked Cosmos MCP project root, mounted read-only at `C:\Cosmos-MCP`.
+      2. `C:\Workspace` -> Isolated read-write workspace created automatically inside the sandbox on logon
+                           (no host sibling folder is required; optionally add another `<MappedFolder>` below
+                            if you wish to share a specific host folder into the sandbox).
+  -->
+  <VGpu>Disable</VGpu>
+  <Networking>Enable</Networking>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>..</HostFolder>
+      <SandboxFolder>C:\Cosmos-MCP</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>cmd.exe /c if not exist C:\CosmosState mkdir C:\CosmosState &amp;&amp; if not exist C:\Workspace mkdir C:\Workspace &amp;&amp; set &quot;COSMOS_MCP_STATE_DIR=C:\CosmosState&quot; &amp;&amp; set &quot;LOCALPC_MCP_STATE_DIR=C:\CosmosState&quot; &amp;&amp; set &quot;COSMOS_MCP_WORKSPACE=C:\Workspace&quot; &amp;&amp; call &quot;C:\Cosmos-MCP\一键启动_Cosmos_MCP.bat&quot; --workspace C:\Workspace</Command>
+  </LogonCommand>
+</Configuration>
