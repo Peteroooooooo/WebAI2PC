@@ -683,19 +683,18 @@ def wait_tunnel_dns_and_https_ready(
     while time.monotonic() < deadline:
         if not dns_ok and host:
             dns_ok, dns_provider = probe_doh_hostname_resolved(host, doh_endpoints=doh_endpoints, timeout_sec=3.0)
-        if dns_ok or not host:
-            probe = probe_public_healthz_end_to_end(clean, timeout_sec=4.0)
-            if probe.get("ok"):
-                return {
-                    "ok": True,
-                    "public_url": clean,
-                    "dns_resolved": True,
-                    "dns_provider": dns_provider or "https_direct",
-                    "status_code": probe.get("status_code", 200),
-                }
-            last_err = str(probe.get("error") or "")
-            last_status_code = int(probe.get("status_code") or 0)
-            last_cf_error_code = int(probe.get("cf_error_code") or 0)
+        probe = probe_public_healthz_end_to_end(clean, timeout_sec=4.0)
+        if probe.get("ok"):
+            return {
+                "ok": True,
+                "public_url": clean,
+                "dns_resolved": True,
+                "dns_provider": dns_provider or "https_direct",
+                "status_code": probe.get("status_code", 200),
+            }
+        last_err = str(probe.get("error") or "")
+        last_status_code = int(probe.get("status_code") or 0)
+        last_cf_error_code = int(probe.get("cf_error_code") or 0)
         time.sleep(1.0)
     out_fail: Dict[str, Any] = {
         "ok": False,
@@ -2042,7 +2041,7 @@ class SrvUsSshTunnelSupervisor:
             "-o",
             "IdentitiesOnly=yes",
             "-o",
-            f"UserKnownHostsFile={kh_path}",
+            f'UserKnownHostsFile="{kh_path}"',
             "-o",
             strict_host_key_opt,
             "-o",
@@ -2122,7 +2121,16 @@ class SrvUsSshTunnelSupervisor:
                 self._last_launch_route = "direct"
             return self.build_command()
 
-        probe_fn = self._tcp_prober or (lambda h, p, t: _probe_tcp_port_reachable(h, p, timeout_sec=t))
+        def _ssh_banner_probe(h: str, p: int, t: float) -> bool:
+            if self._popen_factory is not subprocess.Popen:
+                return _probe_tcp_port_reachable(h, p, timeout_sec=t)
+            with contextlib.suppress(OSError):
+                with socket.create_connection((h, int(p)), timeout=max(0.2, float(t))) as s:
+                    s.settimeout(max(0.2, float(t)))
+                    return s.recv(8).startswith(b"SSH-2.0-")
+            return False
+
+        probe_fn = self._tcp_prober or _ssh_banner_probe
         if self._proxy_detector is not None:
             proxy_raw = self._proxy_detector("https") or self._proxy_detector("http")
         else:
@@ -2142,8 +2150,10 @@ class SrvUsSshTunnelSupervisor:
 
         use_proxy = False
         if pref in ("direct", "proxy"):
-            # Reuse proven route; only probe/switch to the alternate route after >=2 consecutive failures
-            if consec_fails < 2:
+            # Reuse proven route; if历史 `direct` but proxy is now active, verify direct SSH-2.0 banner first
+            if pref == "direct" and consec_fails == 0 and not bool(probe_fn(self.ssh_host, self.ssh_port, min(0.8, max(0.3, self._startup_budget_sec * 0.25)))):
+                use_proxy = True
+            elif consec_fails < 2:
                 use_proxy = pref == "proxy"
             else:
                 alt_use_proxy = pref != "proxy"
@@ -3160,7 +3170,7 @@ async def handle_conn(hub: HubState, reader: asyncio.StreamReader, writer: async
             hdrs[k.strip().lower()] = v.strip()
 
     path_only = path_qs.split("?", 1)[0]
-    if path_only == "/_cosmos_node" and hdrs.get("upgrade", "").lower() == "websocket":
+    if re.match(r"^(?:/u/[a-z0-9_-]{4,64})?/_cosmos_node$", path_only, re.I) and hdrs.get("upgrade", "").lower() == "websocket":
         auth = hdrs.get("authorization", "")
         tok = auth[7:].strip() if auth.startswith("Bearer ") else ""
         if not hub.secret or not hmac.compare_digest(tok.encode(), hub.secret.encode()):
@@ -3217,8 +3227,7 @@ async def handle_conn(hub: HubState, reader: asyncio.StreamReader, writer: async
         norm_path = "/" + norm_path
     norm_low = norm_path.lower()
     if (
-        norm_low == "/_cosmos_node"
-        or norm_low.startswith("/_cosmos_node/")
+        "_cosmos_node" in norm_low.split("/")
         or path_only.lower().startswith("/_cosmos_node")
         or norm_low == "/studio"
         or norm_low.startswith("/studio/")
@@ -3432,6 +3441,8 @@ class VpsWssNodeSupervisor(WorkersDevRelaySupervisor):
         )
         self.node_alias = eff_alias
         self.node_secret = self.tunnel_secret
+        if egress_ip_probe is None:
+            self._egress_ip_probe = lambda: probe_egress_source_ip(self._ws_host)
 
     def _read_local_api_token(self) -> str:
         auth_p = self.state_root / "secrets" / "auth.json"
@@ -3911,13 +3922,17 @@ def provision_vps_hub_oneclick(
 
     auth_doc_remote = dict(auth_doc_local)
     auth_doc_remote.pop("local_api_token", None)
+    from cosmos_mcp.protocol.oauth import load_or_create_totp_secret
+
     auth_json_bytes = (json.dumps(auth_doc_remote, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     node_secret_bytes = (node_secret + "\n").encode("utf-8")
+    totp_secret_bytes = (load_or_create_totp_secret(st_root, prefix=eff_prefix).hex() + "\n").encode("utf-8")
     sec_tar_buf = io.BytesIO()
     with tarfile.open(fileobj=sec_tar_buf, mode="w:gz", compresslevel=9) as sec_tf:
         for arc_name, payload_bytes in (
             ("secrets/auth.json", auth_json_bytes),
             ("secrets/vps_node_secret.txt", node_secret_bytes),
+            ("secrets/totp_secret.key", totp_secret_bytes),
         ):
             ti_sec = tarfile.TarInfo(name=arc_name)
             ti_sec.size = len(payload_bytes)
@@ -4009,7 +4024,7 @@ def provision_vps_hub_oneclick(
         "            stf.extractall('/var/lib/cosmos-mcp/state', filter='data')\n"
         "        else:\n"
         "            stf.extractall('/var/lib/cosmos-mcp/state')\n"
-        "    for s_rel in ('auth.json', 'vps_node_secret.txt'):\n"
+        "    for s_rel in ('auth.json', 'vps_node_secret.txt', 'totp_secret.key'):\n"
         "        sp = pathlib.Path('/var/lib/cosmos-mcp/state/secrets') / s_rel\n"
         "        if sp.is_file():\n"
         "            os.chmod(sp, 0o600)\n"

@@ -365,12 +365,11 @@ def apply_device_consent_layout(
             out = out[:start_idx] + fast_hero + out[end_idx + len(LOCAL_QUICK_END_COMMENT) :]
         else:
             out = out.replace(LOCAL_QUICK_SLOT_COMMENT, fast_hero)
-        if has_error:
-            out = out.replace(
-                '<details class="alt-auth-details" id="alt-auth-details">',
-                '<details class="alt-auth-details" id="alt-auth-details" open>',
-                1,
-            )
+        out = out.replace(
+            '<details class="alt-auth-details" id="alt-auth-details">',
+            '<details class="alt-auth-details" id="alt-auth-details" open>',
+            1,
+        )
         out = out.replace(MOBILE_BRIDGE_SLOT_COMMENT, "")
         out = out.replace(LOCAL_QUICK_SLOT_COMMENT, "")
         return out
@@ -397,10 +396,11 @@ def apply_device_consent_layout(
     if is_mobile:
         if start_idx >= 0 and end_idx > start_idx:
             out = out[:start_idx] + out[end_idx + len(LOCAL_QUICK_END_COMMENT) :]
-        out = out.replace(
-            '<details class="alt-auth-details" id="alt-auth-details">',
+        out = re.sub(
+            r'<details\s+class="alt-auth-details"\s+id="alt-auth-details"(?:\s+open)?>',
             '<details class="alt-auth-details mobile-primary" id="alt-auth-details" open>',
-            1,
+            out,
+            count=1,
         )
         out = re.sub(
             r'(<details[^>]*id="alt-auth-details"[^>]*>\s*)<summary>.*?</summary>',
@@ -409,30 +409,19 @@ def apply_device_consent_layout(
             count=1,
             flags=re.DOTALL,
         )
-        mobile_secondary = (
-            '<details class="secondary-bridge-details" id="mobile-bridge-details">'
-            "<summary>正在电脑端浏览器操作？使用本机一键免输口令桥接</summary>"
-            '<div class="alt-auth-body">'
-            '<button type="submit" class="local-bridge-btn" id="local-bridge-approve-btn" name="auth_mode" value="local_bridge" formnovalidate>'
-            "本机一键允许连接（免输口令）"
-            "</button>"
-            "</div>"
-            "</details>"
-        )
-        out = out.replace(MOBILE_BRIDGE_SLOT_COMMENT, mobile_secondary)
+        out = out.replace(MOBILE_BRIDGE_SLOT_COMMENT, "")
         out = out.replace(LOCAL_QUICK_SLOT_COMMENT, "")
         return out
 
-    # Desktop public `/consent`: keep primary `local_bridge` CTA on top and `<details>` collapsed below (open on error)
+    # Desktop public `/consent`: keep primary `local_bridge` CTA on top and `<details>` open below
     if start_idx >= 0 and end_idx > start_idx:
         inner = out[start_idx + len(LOCAL_QUICK_START_COMMENT) : end_idx]
         out = out[:start_idx] + inner + out[end_idx + len(LOCAL_QUICK_END_COMMENT) :]
-    if has_error:
-        out = out.replace(
-            '<details class="alt-auth-details" id="alt-auth-details">',
-            '<details class="alt-auth-details" id="alt-auth-details" open>',
-            1,
-        )
+    out = out.replace(
+        '<details class="alt-auth-details" id="alt-auth-details">',
+        '<details class="alt-auth-details" id="alt-auth-details" open>',
+        1,
+    )
     out = out.replace(MOBILE_BRIDGE_SLOT_COMMENT, "")
     out = out.replace(LOCAL_QUICK_SLOT_COMMENT, "")
     return out

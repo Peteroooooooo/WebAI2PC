@@ -109,7 +109,7 @@ def test_cli_new_flags_public_url_normalization_and_vps_hub_warning(
     assert rc_st == 0
     st_out = json.loads(capsys.readouterr().out)
     auth_doc = json.loads((st_dir / "secrets" / "auth.json").read_text(encoding="utf-8"))
-    expected_dyn = derive_dynamic_pair_code(auth_doc["password_hash"], auth_doc["salt"])
+    expected_dyn = derive_dynamic_pair_code(auth_doc["password_hash"], auth_doc["salt"], state_root=st_dir)
     assert len(st_out["dynamic_pair_code"]) == 6 and st_out["dynamic_pair_code"].isdigit()
     assert st_out["dynamic_pair_code"] in {expected_dyn, prep["dynamic_pair_code"]}
     assert st_out["enabled_packs"] == ["desktop"]

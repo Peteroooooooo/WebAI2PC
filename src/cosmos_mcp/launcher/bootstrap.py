@@ -172,8 +172,9 @@ def _clean_subproc_env(base_env: Optional[Dict[str, str]] = None, *, strip_proxy
             env["PATH"] = os.pathsep.join(([cur_path] if cur_path else []) + appended)
     if strip_proxy:
         for k in list(env.keys()):
-            if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+            if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy") or k.lower().endswith("_proxy"):
                 env.pop(k, None)
+        env["NO_PROXY"] = env["no_proxy"] = env["PIP_NO_PROXY"] = "*"
     else:
         proxy = detect_configured_proxy()
         if proxy and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):

@@ -122,7 +122,7 @@ from cosmos_mcp.launcher.tunnels import (
     normalize_tunnel_token,
     save_tunnel_token,
 )
-from cosmos_mcp.protocol.oauth import derive_dynamic_pair_code
+from cosmos_mcp.protocol.oauth import get_canonical_dynamic_pair_code
 
 CLI_VERSION = "1.2.2"
 PREFIX_RE = UNAMBIGUOUS_PW_PREFIX_RE
@@ -572,16 +572,13 @@ def read_current_pair_code(state_root: Path, prefix: str = "pc", fallback_token:
 
 
 def read_current_dynamic_pair_code(state_root: Path, prefix: str = "pc") -> str:
-    """Compute live 6-digit dynamic pairing code using the same HMAC-SHA256 derivation as Studio/OAuth."""
+    """Compute live 6-digit dynamic pairing code using canonical v2 TOTP secret + persisted nonce."""
     eff = _norm_prefix(prefix)
-    auth_p = state_root / "secrets" / "auth.json"
-    if auth_p.is_file():
+    if (state_root / "secrets" / "auth.json").is_file() or (state_root / "secrets").is_dir():
         try:
-            doc = json.loads(auth_p.read_text(encoding="utf-8-sig"))
-            pw_hash = str(doc.get("password_hash") or "").strip()
-            salt_hex = str(doc.get("salt") or "").strip()
-            if pw_hash and salt_hex:
-                return derive_dynamic_pair_code(pw_hash, salt_hex)
+            code = get_canonical_dynamic_pair_code(state_root, eff)
+            if len(code) == 6 and code.isdigit():
+                return code
         except Exception:
             pass
     st_dir = state_root / "state"
@@ -1180,7 +1177,7 @@ def ensure_standalone_state(
             display_version=CLI_VERSION,
         )
     pair_code = read_current_pair_code(st_root, eff_p, fallback_token=str(creds["local_api_token"]))
-    dynamic_pair_code = derive_dynamic_pair_code(str(creds.get("password_hash") or ""), str(creds.get("salt") or ""))
+    dynamic_pair_code = get_canonical_dynamic_pair_code(st_root, eff_p)
     studio_local_url = f"http://127.0.0.1:{eff_port}/"
     gw_warn = _detect_cli_gateway_warning(st_root, eff_p, eff_mode, cfg_doc)
     extra_pg_state: Dict[str, Any] = {}

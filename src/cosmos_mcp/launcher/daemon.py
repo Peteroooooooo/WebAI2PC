@@ -2768,6 +2768,7 @@ class StandaloneSupervisorLoop:
                         and slot.ready
                         and slot.ready_url == clean_u
                         and self._is_slot_subproc_healthy(slot_id)
+                        and slot.consecutive_failures < 2
                         and not is_hard_edge_err
                     ):
                         slot.probe_note = err_note
@@ -2784,9 +2785,20 @@ class StandaloneSupervisorLoop:
                     if slot.state != "error":
                         slot.state = "connecting"
                     slot.probe_note = err_note
-                    slot.next_reprobe_mono = time.monotonic() + max(0.05, float(self._tunnel_reprobe_interval_sec))
+                    now_f = time.monotonic()
+                    last_h = getattr(slot, "_last_heal_stop_mono", None)
+                    heal_restart = slot.consecutive_failures >= 3 and (last_h is None or (now_f - float(last_h)) >= 45.0)
+                    if heal_restart:
+                        slot._last_heal_stop_mono = now_f  # type: ignore[attr-defined]
+                        slot.consecutive_failures = 0
+                    slot.next_reprobe_mono = now_f + max(0.05, float(self._tunnel_reprobe_interval_sec))
                     self._recompute_aggregated_gateway_state()
                     self._write_daemon_status_locked(state_label="running", last_error=self._last_tunnel_error)
+                if heal_restart:
+                    if slot_id == "instant":
+                        self._stop_srvus_supervisor() if self._srvus_fixed_active else self._stop_cf_quick_supervisor()
+                    elif slot_id == "self_hosted":
+                        self._stop_cf_named_supervisor() if slot.submode == "cloudflare_token" else self._stop_ssh_tunnel()
                 self._log("public tunnel readiness probe pending [%s] for %s: %s", slot_id, clean_u, slot.probe_note)
 
         threading.Thread(
@@ -3280,6 +3292,11 @@ class StandaloneSupervisorLoop:
             return False
 
         cur_key_sig = self._compute_srvus_key_sig()
+        cfg_d = self._read_cfg_doc() if cur_key_sig[0] else {}
+        saved_srvus = next(
+            (str(u).strip().rstrip("/") for u in (slot.srvus_url, slot.public_url, cfg_d.get("public_base"), *((cfg_d.get("previous_public_bases") or []))) if str(u or "").strip().rstrip("/").lower().endswith(".srv.us")),
+            "",
+        ) if cur_key_sig[0] else ""
         if cur_key_sig != self._last_seen_srvus_key_sig:
             self._last_seen_srvus_key_sig = cur_key_sig
             self._srvus_retry_not_before = 0.0
@@ -3305,6 +3322,9 @@ class StandaloneSupervisorLoop:
                 self._srvus_fixed_active = True
                 self._instant_fallback_active = False
                 return True
+            elif self._is_relay_obj_alive(self._srvus_supervisor) and saved_srvus:
+                slot.srvus_url = slot.srvus_url or saved_srvus
+                return False
             else:
                 self._stop_srvus_supervisor()
 
@@ -3410,6 +3430,11 @@ class StandaloneSupervisorLoop:
             self._log("srv.us persistent SSH tunnel unavailable, falling back if allowed: %s", exc)
 
         if srvus_inst is not None:
+            if saved_srvus and self._is_relay_obj_alive(srvus_inst):
+                self._srvus_supervisor = srvus_inst
+                self._active_srvus_key_sig = cur_key_sig
+                slot.srvus_url = slot.srvus_url or saved_srvus
+                return False
             try:
                 stop_fn = getattr(srvus_inst, "stop", None)
                 if callable(stop_fn):
@@ -3456,14 +3481,15 @@ class StandaloneSupervisorLoop:
                         slot.public_url = clean_cf
                         slot.last_error = ""
                         slot.state = "ready" if slot.ready else "connecting"
-                        hot_refresh_public_url(
-                            self.state_root,
-                            clean_cf,
-                            port=self.port,
-                            prefix=self.prefix,
-                            tunnel_mode=eff_tm,
-                            gateway_id="instant",
-                        )
+                        if not (fallback_from_public_gateway and self._compute_srvus_key_sig()[0] and str(self._read_cfg_doc().get("public_base") or "").strip().lower().endswith(".srv.us")):
+                            hot_refresh_public_url(
+                                self.state_root,
+                                clean_cf,
+                                port=self.port,
+                                prefix=self.prefix,
+                                tunnel_mode=eff_tm,
+                                gateway_id="instant",
+                            )
                     self._recompute_aggregated_gateway_state()
                     self._write_daemon_status(state_label="running", last_error=self._last_tunnel_error)
                     self._verify_slot_public_ready_async(slot, clean_cf, tunnel_mode=eff_tm)
@@ -3493,14 +3519,15 @@ class StandaloneSupervisorLoop:
                         slot.public_url = found_url
                         slot.last_error = ""
                         slot.state = "ready" if slot.ready else "connecting"
-                        hot_refresh_public_url(
-                            self.state_root,
-                            found_url,
-                            port=self.port,
-                            prefix=self.prefix,
-                            tunnel_mode=eff_tm,
-                            gateway_id="instant",
-                        )
+                        if not (fallback_from_public_gateway and self._compute_srvus_key_sig()[0] and str(self._read_cfg_doc().get("public_base") or "").strip().lower().endswith(".srv.us")):
+                            hot_refresh_public_url(
+                                self.state_root,
+                                found_url,
+                                port=self.port,
+                                prefix=self.prefix,
+                                tunnel_mode=eff_tm,
+                                gateway_id="instant",
+                            )
                     self._recompute_aggregated_gateway_state()
                     self._write_daemon_status(state_label="running", last_error=self._last_tunnel_error)
                     self._verify_slot_public_ready_async(slot, found_url, tunnel_mode=eff_tm)
@@ -4750,7 +4777,7 @@ class StandaloneSupervisorLoop:
                     with contextlib.suppress(Exception):
                         sock.close()
 
-    def _terminate_current_server_child(self, *, graceful_drain_sec: float = 4.0) -> bool:
+    def _terminate_current_server_child(self, *, graceful_drain_sec: float = 15.0) -> bool:
         """Gracefully drain in-flight requests up to `graceful_drain_sec` before falling back to `TerminateProcess`.
 
         Returns `True` if the child exited cleanly during graceful drain without hard termination.

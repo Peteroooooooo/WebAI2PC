@@ -2948,37 +2948,6 @@ class StandaloneOAuthProvider(OAuthProvider):  # type: ignore[misc]
             return True
         return bool(super().authenticate_owner(password))
 
-    def _effective_pair_code_salt(self) -> str:
-        nonce = int(getattr(self, "_pair_code_nonce", 0) or 0)
-        return f"{self.salt}:nonce={nonce}" if nonce > 0 else str(self.salt)
-
-    def get_dynamic_pair_code(self, now: Optional[float] = None) -> str:
-        code = derive_dynamic_pair_code(self.password_hash, self._effective_pair_code_salt(), timestamp=now)
-        self._write_latest_dynamic_code(code)
-        return code
-
-    def verify_dynamic_code(self, candidate: str, now: Optional[float] = None) -> bool:
-        return verify_dynamic_pair_code(candidate, self.password_hash, self._effective_pair_code_salt(), now=now)
-
-    def rotate_pair_code(self, now: Optional[float] = None) -> str:
-        lock = getattr(self, "_pair_code_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._pair_code_lock = lock
-        with lock:
-            prev = self.get_dynamic_pair_code(now=now)
-            cur_nonce = int(getattr(self, "_pair_code_nonce", 0) or 0)
-            for step in range(1, 64):
-                next_nonce = cur_nonce + step
-                eff_salt = f"{self.salt}:nonce={next_nonce}"
-                cand = derive_dynamic_pair_code(self.password_hash, eff_salt, timestamp=now)
-                if cand != prev:
-                    self._pair_code_nonce = next_nonce
-                    self._write_latest_dynamic_code(cand)
-                    return cand
-            self._pair_code_nonce = cur_nonce + 1
-            return self.get_dynamic_pair_code(now=now)
-
     def _render_consent_html(
         self,
         *,
@@ -5519,6 +5488,15 @@ def mount_standalone_status_ui(
                         policy,
                         "self_hosted",
                         public_url=next_sh_rot,
+                        port=port,
+                        set_public_url=set_public_url,
+                    )
+                raw_inst_pub = str(cur_slots_rot["instant"].get("public_url") or "").strip()
+                if raw_inst_pub:
+                    _update_studio_gateway_slot(
+                        policy,
+                        "instant",
+                        public_url=apply_endpoint_secret_to_url(raw_inst_pub, new_sec, previous_secret=prev_sec),
                         port=port,
                         set_public_url=set_public_url,
                     )

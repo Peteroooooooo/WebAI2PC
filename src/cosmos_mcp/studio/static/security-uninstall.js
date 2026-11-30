@@ -350,10 +350,19 @@
               showStudioToast("当前仅限在本机浏览器复制备用口令", true);
               return;
             }
+            var revealFallback = function () {
+              pwBox.setAttribute("data-shown", "1");
+              pwBox.textContent = pw;
+              if (toggleBtn) toggleBtn.textContent = "隐藏口令";
+              showStudioToast("浏览器限制自动复制，已展开备用口令，请手动选中复制", true);
+            };
             if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(pw);
+              navigator.clipboard.writeText(pw).then(function () {
+                showStudioToast("已复制备用口令 · 切勿发给任何他人或群聊", false);
+              }).catch(revealFallback);
+            } else {
+              revealFallback();
             }
-            showStudioToast("已复制备用口令 · 切勿发给任何他人或群聊", false);
           });
         },
         true

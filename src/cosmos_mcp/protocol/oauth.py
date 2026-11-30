@@ -202,7 +202,7 @@ from cosmos_mcp.core.fs_tx import (
 )
 
 LOGGER = logging.getLogger("cosmos_mcp.oauth")
-SCOPES: List[str] = ["workspace", "server:read", "server:admin"]
+SCOPES: List[str] = ["workspace", "server:read", "server:admin", "offline_access", "mcp:tools"]
 SUB_WORKSTATION_SCOPES: List[str] = ["workspace", "server:read"]
 READONLY_SCOPES: List[str] = ["server:read"]
 TEMPORARY_SESSION_TTL_SEC: int = 7200
@@ -983,6 +983,47 @@ def derive_dynamic_pair_code(
         | (mac[offset + 3] & 0xFF)
     ) % 1_000_000
     return f"{code_num:06d}"
+
+
+def get_canonical_dynamic_pair_code(
+    state_root: Union[str, Path],
+    prefix: str = "pc",
+    *,
+    now: Optional[float] = None,
+    rotate: bool = False,
+) -> str:
+    st_root = Path(state_root).expanduser().resolve()
+    eff_pfx = normalize_prefix(prefix)
+    auth_p = st_root / "secrets" / "auth.json"
+    doc: Dict[str, Any] = {}
+    if auth_p.is_file():
+        with contextlib.suppress(Exception):
+            loaded = json.loads(auth_p.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                doc = loaded
+    pw_hash = str(doc.get("password_hash") or "").strip()
+    salt_hex = str(doc.get("salt") or "").strip()
+    nonce = max(0, int(doc.get("pair_code_nonce") or 0))
+    totp_sec = load_or_create_totp_secret(st_root, prefix=eff_pfx)
+    code = derive_dynamic_pair_code(
+        pw_hash, f"{salt_hex}:nonce={nonce}" if nonce > 0 else salt_hex, timestamp=now, totp_secret=totp_sec
+    )
+    if rotate:
+        for step in range(1, 64):
+            cand_n = nonce + step
+            cand = derive_dynamic_pair_code(pw_hash, f"{salt_hex}:nonce={cand_n}", timestamp=now, totp_secret=totp_sec)
+            if cand != code:
+                nonce, code = cand_n, cand
+                break
+        if doc:
+            doc["pair_code_nonce"] = nonce
+            atomic_write_text(auth_p, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode_override=0o600)
+    st_dir = st_root / "state"
+    with contextlib.suppress(OSError):
+        st_dir.mkdir(parents=True, exist_ok=True)
+        for fn in (["latest_dynamic_pair_code.txt", f"latest_dynamic_pair_code_{eff_pfx}.txt"] if eff_pfx != "pc" else ["latest_dynamic_pair_code.txt"]):
+            atomic_write_text(st_dir / fn, f"{code}\n")
+    return code
 
 
 def verify_dynamic_pair_code(
@@ -2246,6 +2287,7 @@ class OAuthProvider:
         self._initial_allowed_resources: Set[str] = set(base_allowed)
         self.allowed_resources: Set[str] = set(base_allowed)
         self.trusted_gateways: Dict[Tuple[str, str], TrustedGatewayEndpoint] = {}
+        self._grace_gateway_slots: Dict[str, str] = {}
         self._explicit_empty_gateways: bool = False
         self._gateway_sync_listeners: List[Callable[[], None]] = []
         if trusted_gateways is not None:
@@ -2492,10 +2534,17 @@ class OAuthProvider:
             next_allowed.update({ep.base_url, ep.resource.rstrip("/"), ep.readonly_resource.rstrip("/")})
             root_origin = f"{ep.scheme}://{ep.authority}"
             next_allowed.update({root_origin, f"{root_origin}/mcp", f"{root_origin}/mcp/readonly"})
+        grace_slots: Dict[str, str] = {}
+        prim_gid = next((ep.gateway_id for ep in new_map.values() if ep.base_url == self.base_url and ep.gateway_id not in ("default", "grace")), "")
         for gb in grace_bases or ():
             clean_gb = str(gb or "").strip().rstrip("/")
             if clean_gb.startswith(("http://", "https://")):
                 next_allowed.update({clean_gb, f"{clean_gb}/mcp", f"{clean_gb}/mcp/readonly"})
+                gb_auth = (urlsplit(clean_gb).netloc or "").strip().lower()
+                gb_gid = "instant" if gb_auth.endswith((".srv.us", ".trycloudflare.com")) else ("workers_dev" if gb_auth.endswith(".workers.dev") else (prim_gid or "self_hosted"))
+                if gb_auth:
+                    grace_slots[gb_auth] = gb_gid
+        self._grace_gateway_slots = grace_slots
         if replace_allowed_resources:
             self.allowed_resources.clear()
         self.allowed_resources.update(next_allowed)
@@ -2691,6 +2740,13 @@ class OAuthProvider:
 
     def _effective_pair_code_salt(self) -> str:
         nonce = int(getattr(self, "_pair_code_nonce", 0) or 0)
+        st_root = self._resolve_totp_state_root()
+        if st_root is not None and (st_root / "secrets" / "auth.json").is_file():
+            with contextlib.suppress(Exception):
+                doc = json.loads((st_root / "secrets" / "auth.json").read_text(encoding="utf-8-sig"))
+                if isinstance(doc, dict) and "pair_code_nonce" in doc:
+                    nonce = max(nonce, int(doc.get("pair_code_nonce") or 0))
+                    self._pair_code_nonce = nonce
         base_salt = str(getattr(self, "pair_salt", "") or self.salt or "")
         return f"{base_salt}:nonce={nonce}" if nonce > 0 else base_salt
 
@@ -2721,6 +2777,11 @@ class OAuthProvider:
             lock = threading.Lock()
             self._pair_code_lock = lock
         with lock:
+            st_root = self._resolve_totp_state_root()
+            if st_root is not None and (st_root / "secrets" / "auth.json").is_file():
+                cand = get_canonical_dynamic_pair_code(st_root, self._effective_totp_prefix(), now=now, rotate=True)
+                self._effective_pair_code_salt()
+                return cand
             totp_sec = self._get_totp_secret_bytes()
             prev = self.get_dynamic_pair_code(now=now)
             cur_nonce = int(getattr(self, "_pair_code_nonce", 0) or 0)
@@ -4176,6 +4237,10 @@ class OAuthProvider:
             or not hmac.compare_digest(inc_sess_hash, exp_sess_hash)
             or not hmac.compare_digest(inc_sess_hash, proof_sess_hash)
         ):
+            if not inc_sess_hash and "text/html" in (request.headers.get("accept") or "").lower():
+                pub_comp = self._public_complete_url(request, pending)
+                fb_base = pub_comp[:-9] if pub_comp.endswith("/complete") else f"{self.base_url}/consent"
+                return RedirectResponse(construct_redirect_uri(fb_base, ticket=ticket, bridge_fallback="1"), status_code=302, headers=headers)
             LOGGER.warning("consent_complete rejected: consent session cookie missing or mismatched (Consent CSRF blocked)")
             return self.consent_message(
                 request,
@@ -4310,13 +4375,13 @@ class OAuthProvider:
                     return True
             return False
         eff_map = self.get_effective_trusted_gateways()
+        grace_map = getattr(self, "_grace_gateway_slots", None) or {}
         ep_a = eff_map.get((auth_a, pfx_a)) or eff_map.get((auth_a, ""))
         ep_b = eff_map.get((auth_b, pfx_b)) or eff_map.get((auth_b, ""))
-        if ep_a is not None and ep_b is not None:
-            gid_a = str(getattr(ep_a, "gateway_id", "") or "").strip()
-            gid_b = str(getattr(ep_b, "gateway_id", "") or "").strip()
-            if gid_a and gid_a == gid_b and gid_a not in ("default", "grace"):
-                return True
+        gid_a = (str(getattr(ep_a, "gateway_id", "") or "").strip() if ep_a is not None else "") or grace_map.get(auth_a, "")
+        gid_b = (str(getattr(ep_b, "gateway_id", "") or "").strip() if ep_b is not None else "") or grace_map.get(auth_b, "")
+        if gid_a and gid_a == gid_b and gid_a not in ("default", "grace"):
+            return True
         return False
 
     def mint_personal_access_token(
@@ -4640,6 +4705,16 @@ class OAuthProvider:
             raise TokenError("invalid_grant", "Refresh token already used or expired")
         if cached_replay:
             unwrapped = _unwrap_replay_tokens(refresh_token.token, cached_replay)
+            cur_tok, hop = refresh_token.token, 0
+            while hop < 8 and unwrapped and unwrapped.get("refresh_token"):
+                nxt_rt = str(unwrapped["refresh_token"])
+                if self.store.get("refresh", nxt_rt) is not None or nxt_rt == cur_tok:
+                    break
+                nxt_rep = self.store.get("refresh_replay", nxt_rt)
+                nxt_unw = _unwrap_replay_tokens(nxt_rt, nxt_rep) if nxt_rep else None
+                if not nxt_unw or not nxt_unw.get("access_token"):
+                    break
+                cur_tok, cached_replay, unwrapped, hop = nxt_rt, nxt_rep, nxt_unw, hop + 1
             if not unwrapped or not unwrapped.get("access_token"):
                 raise TokenError("invalid_grant", "Refresh replay cache invalid")
             cached_iss_res = cached_replay.get("issued_resource", cached_replay.get("resource"))

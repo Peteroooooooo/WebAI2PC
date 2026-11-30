@@ -454,8 +454,8 @@ def test_fix3_workers_supervisor_tightened_timeouts_and_no_bare_fallback_on_work
         local_port=18901,
         state_root=tmp_path / "st_fix3",
     )
-    assert sup.ping_interval_sec == 12.0
-    assert sup.idle_timeout_sec == 22.0
+    assert sup.ping_interval_sec == 6.0
+    assert sup.idle_timeout_sec == 7.5
     assert sup.write_timeout_sec == 5.0
 
     # Verify socket write timeout is capped to 5.0s after connect (even when handshake timeout=15.0)
@@ -782,24 +782,25 @@ def test_fix5_probe_proxy_502_fallback_and_healthy_subproc_keeps_ready(
         slot_inst = sup._gateway_slots["instant"]
         assert slot_inst.ready is True
 
-        # Simulate 3 consecutive local recheck timeouts while `cloudflared` process remains alive
+        # Single transient local recheck timeout keeps `ready=True`; sustained (>=2/3) failures clear & heal
         probe_ok["val"] = False
-        for _ in range(3):
-            slot_inst.next_reprobe_mono = time.monotonic() - 1.0
-            sup._poll_tunnel_readiness()
-            wait_tunnel_probes()
-            assert slot_inst.ready is True
-            assert slot_inst.probe_note == "timeout_waiting_for_tunnel_ready"
+        slot_inst.next_reprobe_mono = time.monotonic() - 1.0
+        sup._poll_tunnel_readiness()
+        wait_tunnel_probes()
+        assert slot_inst.ready is True
+        assert slot_inst.probe_note == "timeout_waiting_for_tunnel_ready"
 
         d_alive = json.loads(daemon.daemon_status_path(st_dir).read_text(encoding="utf-8"))
         assert d_alive["tunnel_ready"] is True
         assert d_alive["gateways"]["instant"]["ready"] is True
         assert d_alive["gateways"]["instant"]["probe_note"] == "timeout_waiting_for_tunnel_ready"
 
-        # Once `cloudflared` process actually exits, `_poll_tunnel_readiness` immediately clears `ready`
-        cf_holder["inst"]._alive = False
-        sup._poll_tunnel_readiness()
+        for _ in range(2):
+            slot_inst.next_reprobe_mono = time.monotonic() - 1.0
+            sup._poll_tunnel_readiness()
+            wait_tunnel_probes()
         assert slot_inst.ready is False
+        assert cf_holder["inst"]._alive is False
     finally:
         sup._stop_cf_supervisor()
         sup._sup_logger.removeHandler(sup._sup_log_handler)

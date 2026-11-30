@@ -7200,38 +7200,13 @@
       })
       .catch(function () {
         clearTimeout(timer1);
-        var ctrl2 = typeof AbortController !== "undefined" ? new AbortController() : null;
-        var timer2 = setTimeout(function () {
-          if (ctrl2) ctrl2.abort();
-        }, 1600);
-        return fetch(originUrl + "/healthz", {
-          method: "GET",
-          mode: "no-cors",
-          cache: "no-store",
-          credentials: "omit",
-          signal: ctrl2 ? ctrl2.signal : undefined
-        })
-          .then(function () {
-            clearTimeout(timer2);
-            var ms2 = Math.max(1, Math.round(nowFn() - t0));
-            return {
-              attempted: true,
-              status: "ok",
-              latency_ms: ms2,
-              message_zh: "浏览器直达正常 · " + ms2 + "ms",
-              message_en: "Browser direct reachability OK · " + ms2 + "ms"
-            };
-          })
-          .catch(function () {
-            clearTimeout(timer2);
-            return {
-              attempted: true,
-              status: "unreachable",
-              latency_ms: null,
-              message_zh: "",
-              message_en: ""
-            };
-          });
+        return {
+          attempted: true,
+          status: "uncertain",
+          latency_ms: null,
+          message_zh: "浏览器跨域探测受限（状态待确认），首次打开授权页若遇拦截可使用 6 位动态配对码",
+          message_en: "Browser cross-origin check restricted (status uncertain); use the 6-digit pairing code if consent is blocked."
+        };
       });
   }
 
@@ -7240,8 +7215,8 @@
     if (norm === "ok" || norm === "ready") {
       return { cls: "is-ok", text: isEn ? "OK" : "正常" };
     }
-    if (norm === "warn" || norm === "connecting") {
-      return { cls: "is-warn", text: norm === "connecting" ? (isEn ? "Connecting" : "连接中") : (isEn ? "Warn" : "注意") };
+    if (norm === "warn" || norm === "connecting" || norm === "uncertain") {
+      return { cls: "is-warn", text: norm === "connecting" ? (isEn ? "Connecting" : "连接中") : norm === "uncertain" ? (isEn ? "Uncertain" : "待确认") : (isEn ? "Warn" : "注意") };
     }
     if (norm === "error") {
       return { cls: "is-error", text: isEn ? "Error" : "阻断" };

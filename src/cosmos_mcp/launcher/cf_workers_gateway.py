@@ -128,6 +128,8 @@ const ALLOWED_EXACT_PATHS = new Set([
   "/mcp-skill.md",
   "/skill",
   "/skill.md",
+  "/tutorials.md",
+  "/llms.txt",
   "/healthz",
 ]);
 
@@ -273,13 +275,23 @@ function buildCleanHeaders(request, url, publicPrefix) {
   return out;
 }
 
-function offlineHealthzResponse() {
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
+function withLoopbackCors(headersObj, originVal) {
+  if (originVal && LOOPBACK_ORIGIN_RE.test(originVal)) {
+    headersObj["access-control-allow-origin"] = originVal;
+    headersObj["vary"] = "Origin";
+  }
+  return headersObj;
+}
+
+function offlineHealthzResponse(originVal = "") {
   return new Response('{"status":"tunnel_offline"}', {
     status: 503,
-    headers: {
+    headers: withLoopbackCors({
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
-    },
+    }, originVal),
   });
 }
 
@@ -287,6 +299,10 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const route = parseTenantRoute(url.pathname);
+    const reqOrigin = request.headers.get("origin") || "";
+    if (request.method === "OPTIONS" && normalizePathname(route.innerPath).toLowerCase() === "/healthz" && LOOPBACK_ORIGIN_RE.test(reqOrigin)) {
+      return new Response(null, { status: 204, headers: withLoopbackCors({ "access-control-allow-methods": "GET, OPTIONS" }, reqOrigin) });
+    }
 
     // 1. Edge hard-block local management UI & loopback consent bridge
     if (isBlockedLocalAdminPath(route.innerPath)) {
@@ -368,7 +384,7 @@ export class CosmosRelayDO extends DurableObject {
       }
       if (!entry.headResolved) {
         entry.headResolved = true;
-        entry.resolveHead(offlineHealthzResponse());
+        entry.resolveHead(offlineHealthzResponse(entry.reqOrigin));
       } else if (entry.controller) {
         try {
           entry.controller.close();
@@ -437,17 +453,18 @@ export class CosmosRelayDO extends DurableObject {
     }
 
     const isHealthz = innerNorm.toLowerCase() === "/healthz";
+    const reqOrigin = request.headers.get("origin") || "";
     let deviceWs = this._getDeviceSocket();
     if (!deviceWs) {
       if (isHealthz) {
-        return offlineHealthzResponse();
+        return offlineHealthzResponse(reqOrigin);
       }
       const elapsedSinceDrop = this.lastDisconnectAt > 0 ? Date.now() - this.lastDisconnectAt : Infinity;
       if (elapsedSinceDrop < RECONNECT_HOLD_MS) {
         deviceWs = await this._waitForReconnect(RECONNECT_HOLD_MS - elapsedSinceDrop);
       }
       if (!deviceWs) {
-        return offlineHealthzResponse();
+        return offlineHealthzResponse(reqOrigin);
       }
     }
 
@@ -464,6 +481,7 @@ export class CosmosRelayDO extends DurableObject {
       reqIdBytes,
       reqIdHex,
       isHealthz,
+      reqOrigin,
       headResolved: false,
       resolveHead: resolveHeadFn,
       controller: null,
@@ -516,10 +534,10 @@ export class CosmosRelayDO extends DurableObject {
           entry.headResolved = true;
           entry.resolveHead(
             isHealthz
-              ? offlineHealthzResponse()
+              ? offlineHealthzResponse(reqOrigin)
               : new Response('{"error":"gateway_timeout"}', {
                   status: 504,
-                  headers: { "content-type": "application/json; charset=utf-8" },
+                  headers: withLoopbackCors({ "content-type": "application/json; charset=utf-8" }, reqOrigin),
                 })
           );
         } else if (entry.controller) {
@@ -610,7 +628,7 @@ export class CosmosRelayDO extends DurableObject {
             this.pendingMap.delete(reqIdHex);
             if (!entry.headResolved) {
               entry.headResolved = true;
-              entry.resolveHead(offlineHealthzResponse());
+              entry.resolveHead(offlineHealthzResponse(reqOrigin));
             }
           }
         }
@@ -628,8 +646,11 @@ export class CosmosRelayDO extends DurableObject {
             entry.headResolved = true;
             entry.resolveHead(
               isHealthz
-                ? offlineHealthzResponse()
-                : new Response('{"error":"request_stream_aborted"}', { status: 502 })
+                ? offlineHealthzResponse(reqOrigin)
+                : new Response('{"error":"request_stream_aborted"}', {
+                    status: 502,
+                    headers: withLoopbackCors({ "content-type": "application/json; charset=utf-8" }, reqOrigin),
+                  })
             );
           } else if (entry.controller) {
             try {
@@ -676,12 +697,19 @@ export class CosmosRelayDO extends DurableObject {
         }
         this.pendingMap.delete(reqIdHex);
         entry.headResolved = true;
-        entry.resolveHead(new Response("Bad Gateway", { status: 502 }));
+        entry.resolveHead(new Response('{"error":"bad_gateway"}', {
+          status: 502,
+          headers: withLoopbackCors({ "content-type": "application/json; charset=utf-8" }, entry.reqOrigin),
+        }));
         return;
       }
 
       const status = Number(meta.status) || 200;
       const respHeaders = new Headers();
+      if (entry.isHealthz && entry.reqOrigin && LOOPBACK_ORIGIN_RE.test(entry.reqOrigin)) {
+        respHeaders.set("access-control-allow-origin", entry.reqOrigin);
+        respHeaders.set("vary", "Origin");
+      }
       if (Array.isArray(meta.headers)) {
         for (const pair of meta.headers) {
           if (Array.isArray(pair) && pair.length >= 2) {
@@ -2402,6 +2430,13 @@ def deploy_cloudflare_workers_gateway(
 
     # Burn-after-deploy: zero-fill & delete any plaintext `cloudflare_api_token*.txt` from disk!
     shred_cloudflare_api_token(st_root, prefix=eff_prefix)
+    with contextlib.suppress(Exception):
+        from cosmos_mcp.core.config import apply_endpoint_secret_to_url, load_endpoint_secret
+
+        active_ep_sec = load_endpoint_secret(st_root, prefix=eff_prefix)
+        if active_ep_sec:
+            workers_dev_url = apply_endpoint_secret_to_url(workers_dev_url, active_ep_sec)
+            final_public_url = apply_endpoint_secret_to_url(final_public_url, active_ep_sec)
 
     with contextlib.suppress(Exception):
         from cosmos_mcp.launcher.tunnels import hot_refresh_public_url
@@ -2990,8 +3025,8 @@ class WorkersDevRelaySupervisor:
         tunnel_endpoint_path: str = "/_cosmos_tunnel",
         extra_ws_headers: Optional[Dict[str, str]] = None,
         proxy_url: Optional[str] = None,
-        ping_interval_sec: float = 12.0,
-        idle_timeout_sec: float = 22.0,
+        ping_interval_sec: float = 6.0,
+        idle_timeout_sec: float = 7.5,
         write_timeout_sec: float = 5.0,
         backoff_schedule: Sequence[float] = (1.0, 2.0, 5.0, 15.0),
         max_workers: int = 16,

@@ -154,8 +154,7 @@ def _register_and_open_consent(
         headers={**hdrs, "Accept": BROWSER_HTML_ACCEPT},
     )
     assert r_get.status_code == 200
-    assert '<details class="alt-auth-details" id="alt-auth-details">' in r_get.text
-    assert '<details class="alt-auth-details" id="alt-auth-details" open>' not in r_get.text
+    assert '<details class="alt-auth-details" id="alt-auth-details" open>' in r_get.text
 
     m_ticket = re.search(r'name="ticket"\s+value="([^"]+)"', r_get.text)
     m_csrf = re.search(r'name="csrf"\s+value="([^"]+)"', r_get.text)
