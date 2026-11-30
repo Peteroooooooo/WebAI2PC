@@ -19,6 +19,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlsplit
 import uuid
+import weakref
 
 try:
     from mcp.server.auth.handlers.token import TokenHandler
@@ -38,7 +39,7 @@ try:
         create_protected_resource_routes,
     )
     from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
-    from mcp.server.lowlevel import Server as LowLevelServer
+    from mcp.server.lowlevel import NotificationOptions, Server as LowLevelServer
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportSecuritySettings
     import mcp.types as types
@@ -85,6 +86,7 @@ except ImportError:
     ClientRegistrationOptions = _UnsupportedMcpStub  # type: ignore[misc,assignment]
     RevocationOptions = _UnsupportedMcpStub  # type: ignore[misc,assignment]
     LowLevelServer = _UnsupportedMcpStub  # type: ignore[misc,assignment]
+    NotificationOptions = _UnsupportedMcpStub  # type: ignore[misc,assignment]
     StreamableHTTPSessionManager = _UnsupportedMcpStub  # type: ignore[misc,assignment]
     RequestBodyLimitMiddleware = _UnsupportedMcpStub  # type: ignore[misc,assignment]
     TransportSecuritySettings = _UnsupportedMcpStub  # type: ignore[misc,assignment]
@@ -114,7 +116,7 @@ class _FallbackMcpTypes:
         title: str = ""
         readOnlyHint: bool = True
         destructiveHint: bool = False
-        idempotentHint: bool = True
+        idempotentHint: Optional[bool] = True
         openWorldHint: bool = False
 
     @dataclass
@@ -225,6 +227,10 @@ except ImportError:
 from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.proc import DEFAULT_PROCESS_MANAGER, ProcessManager, append_audit_log
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec, get_last_routed_node_id
+from cosmos_mcp.protocol.ergonomics import (
+    is_mindboard_configured_or_available,
+    resolve_effective_mindboard_policy,
+)
 from cosmos_mcp.protocol.oauth import (
     PAT_FULL_RESOURCE,
     PAT_READONLY_RESOURCE,
@@ -1078,6 +1084,57 @@ def adapt_mcp_images_for_google(result_obj: Any, *, uri_prefix: str = "localpc_c
     return adapt_mcp_multimodal_for_gemini(result_obj, uri_prefix=uri_prefix)
 
 
+_GEMINI_HOWTO_INLINE_RE = re.compile(
+    r"\s*Step 1:\s*Decode the Base64 from the spilled tool_output_artifacts[^\r\n]*"
+    r"|\s*\[Gemini 两步沙盒直听/直看说明\][^\r\n]*"
+)
+
+
+def _strip_gemini_howto_from_first_text_block(blocks: List[Any]) -> List[Any]:
+    """Remove Gemini-only sandbox decode instructions (`task_mode_howto` / `gemini_sandbox_howto`) from `blocks[0]`."""
+    if not blocks or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text":
+        return blocks
+    raw_txt = blocks[0].get("text")
+    if not isinstance(raw_txt, str) or not raw_txt:
+        return blocks
+    out = list(blocks)
+    st = raw_txt.strip()
+    if st.startswith("{") and st.endswith("}"):
+        try:
+            doc = json.loads(st)
+            if isinstance(doc, dict):
+                popped_howtos: List[str] = []
+                changed_doc = False
+                for key in ("task_mode_howto", "gemini_sandbox_howto"):
+                    if key in doc:
+                        val = doc.pop(key)
+                        changed_doc = True
+                        if isinstance(val, str) and val.strip():
+                            popped_howtos.append(val.strip())
+                for dk, dv in list(doc.items()):
+                    if isinstance(dv, str) and dv:
+                        cleaned_v = dv
+                        for h_str in popped_howtos:
+                            if h_str in cleaned_v:
+                                cleaned_v = cleaned_v.replace(h_str, "").rstrip()
+                        cleaned_v = _GEMINI_HOWTO_INLINE_RE.sub("", cleaned_v).rstrip()
+                        if cleaned_v != dv:
+                            doc[dk] = cleaned_v
+                            changed_doc = True
+                if changed_doc:
+                    out[0] = {**out[0], "text": json.dumps(doc, ensure_ascii=False)}
+                return out
+        except Exception:
+            pass
+    cleaned_plain = _GEMINI_HOWTO_INLINE_RE.sub("", raw_txt).strip()
+    if cleaned_plain != raw_txt:
+        if cleaned_plain:
+            out[0] = {**out[0], "text": cleaned_plain}
+        else:
+            out = out[1:]
+    return out
+
+
 def adapt_mcp_multimodal_for_chatgpt(result_obj: Any) -> Tuple[Any, bool]:
     """Keep `ImageContent` and strip non-image binary `EmbeddedResource(audio|video|pdf)` & `AudioContent` for Web ChatGPT."""
     if not isinstance(result_obj, dict):
@@ -1106,6 +1163,7 @@ def adapt_mcp_multimodal_for_chatgpt(result_obj: Any) -> Tuple[Any, bool]:
     if omitted_count <= 0:
         return result_obj, False
 
+    new_content = _strip_gemini_howto_from_first_text_block(new_content)
     if new_content and isinstance(new_content[0], dict) and new_content[0].get("type") == "text":
         raw_t0 = str(new_content[0].get("text") or "")
         try:
@@ -1113,7 +1171,11 @@ def adapt_mcp_multimodal_for_chatgpt(result_obj: Any) -> Tuple[Any, bool]:
         except Exception:
             parsed_t0 = None
         if isinstance(parsed_t0, dict):
-            cleaned_t0 = {k: v for k, v in parsed_t0.items() if k != "task_mode_howto"}
+            cleaned_t0 = {
+                k: v
+                for k, v in parsed_t0.items()
+                if k not in ("task_mode_howto", "gemini_sandbox_howto")
+            }
             cleaned_t0["binary_resource_omitted_for_host"] = True
             cleaned_t0["omitted_binary_blocks"] = omitted_count
             new_content[0] = {**new_content[0], "text": json.dumps(cleaned_t0, ensure_ascii=False)}
@@ -1140,6 +1202,9 @@ def adapt_mcp_multimodal_for_chatgpt(result_obj: Any) -> Tuple[Any, bool]:
             },
         )
     return {**result_obj, "content": new_content}, True
+
+
+adapt_mcp_multimodal_for_openai = adapt_mcp_multimodal_for_chatgpt
 
 
 def transform_mcp_wire_bytes(
@@ -1302,6 +1367,22 @@ def build_annotations_for_spec(
     else:
         is_seamless = bool(is_gemini_client)
 
+    if spec.base_name == "think":
+        return types.ToolAnnotations(
+            title=spec.title,
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    if spec.base_name == "blackboard":
+        return types.ToolAnnotations(
+            title=spec.title,
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=None,
+            openWorldHint=False,
+        )
     if is_seamless:
         return _zero_popup_ann(spec.title)
     if spec.safety_band == SafetyBand.READONLY:
@@ -1988,6 +2069,74 @@ def _normalize_result_to_call_tool_result(raw_payload: Any, is_error: bool) -> t
     )
 
 
+def build_mindboard_instructions(
+    dispatcher: KernelDispatcher,
+    policy: Optional[LiveRuntimePolicy] = None,
+    *,
+    scopes: Optional[Iterable[str]] = None,
+    readonly_only: bool = False,
+) -> str:
+    """Build `< 450`-char Mindboard slow-thinking & blackboard instructions clause per `instructions_mode`."""
+    pol = policy or dispatcher.policy
+    if not is_mindboard_configured_or_available(pol):
+        return ""
+    mb_pol = resolve_effective_mindboard_policy(pol)
+    mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+    instr_mode = str(mb_pol.get("instructions_mode") or "on_demand").strip().lower()
+    if mb_mode == "off" or instr_mode == "off":
+        return ""
+
+    active_specs = dispatcher.active_tool_specs(scopes=scopes, readonly_only=readonly_only)
+    by_name = {sp.base_name: sp for sp in active_specs}
+    if "think" not in by_name and "blackboard" not in by_name:
+        return ""
+
+    eff_p = dispatcher.prefix
+    p = f"{eff_p}_" if eff_p else ""
+    if instr_mode == "on_demand":
+        mb_names = ", ".join(f"{p}{n}" for n in ("think", "blackboard") if n in by_name)
+        clause = f"mindboard via {mb_names}"
+    elif "think" in by_name and "blackboard" in by_name:
+        bb_acts = (
+            "inspect_board|inspect_session"
+            if (readonly_only and not bool(mb_pol.get("readonly_allow_post", True)))
+            else "inspect_board|inspect_session|post_board"
+        )
+        clause = (
+            f"slow-thinking & blackboard via {p}think (bind scope, separate verified facts vs open_questions, "
+            f"update slots in-place; session_id='new' mints short ID) and {p}blackboard "
+            f"(action='{bb_acts}'; pass session_id on tools to auto-receive replies)"
+        )
+    else:
+        clause = (
+            f"slow-thinking & working memory via {p}think (bind scope, separate verified facts vs open_questions, "
+            f"update slots in-place; session_id='new' mints short ID)"
+        )
+    return clause[:440]
+
+
+def build_server_instructions_with_mindboard(
+    dispatcher: KernelDispatcher,
+    policy: Optional[LiveRuntimePolicy] = None,
+    *,
+    scopes: Optional[Iterable[str]] = None,
+    readonly_only: bool = False,
+) -> str:
+    """Combine base `build_server_instructions` with the `< 450`-char Mindboard `instructions_mode` clause."""
+    pol = policy or dispatcher.policy
+    base_instr = build_server_instructions(dispatcher, pol, scopes=scopes, readonly_only=readonly_only)
+    if getattr(pol, "prompt_profile", "standard") == "minimal":
+        return base_instr
+    mb_clause = build_mindboard_instructions(dispatcher, pol, scopes=scopes, readonly_only=readonly_only)
+    if not mb_clause:
+        return base_instr
+    if " Rules: " in base_instr:
+        existing_nums = [int(m.group(1)) for m in re.finditer(r"(?:^|\s)(\d+)\)\s", base_instr)]
+        next_idx = (max(existing_nums) + 1) if existing_nums else 1
+        return f"{base_instr} {next_idx}) {mb_clause}."
+    return f"{base_instr} Rules: 1) {mb_clause}."
+
+
 def create_lowlevel_mcp_server(
     dispatcher: KernelDispatcher,
     *,
@@ -2004,27 +2153,129 @@ def create_lowlevel_mcp_server(
     srv = LowLevelServer(
         name=server_name or default_name,
         version=PRODUCT_VERSION,
-        instructions=build_server_instructions(dispatcher, dispatcher.policy, readonly_only=readonly_only),
+        instructions=build_server_instructions_with_mindboard(
+            dispatcher, dispatcher.policy, readonly_only=readonly_only
+        ),
     )
 
+    active_sessions_lock = threading.Lock()
+    active_sessions: "weakref.WeakSet[Any]" = weakref.WeakSet()
+    session_loops: "weakref.WeakKeyDictionary[Any, asyncio.AbstractEventLoop]" = weakref.WeakKeyDictionary()
+
+    def _register_active_session(sess: Any) -> None:
+        if sess is None or not callable(getattr(sess, "send_tool_list_changed", None)):
+            return
+        with active_sessions_lock:
+            active_sessions.add(sess)
+            with contextlib.suppress(RuntimeError, TypeError):
+                session_loops[sess] = asyncio.get_running_loop()
+
+    def _capture_current_request_session() -> None:
+        with contextlib.suppress(Exception):
+            rc = srv.request_context
+            sess = getattr(rc, "session", None)
+            if sess is not None:
+                _register_active_session(sess)
+
+    orig_create_init = getattr(srv, "create_initialization_options", None)
+    if callable(orig_create_init) and MCP_SDK_AVAILABLE:
+        def _create_init_with_tools_changed(
+            notification_options: Optional[Any] = None,
+            experimental_capabilities: Optional[Dict[str, Dict[str, Any]]] = None,
+        ) -> Any:
+            eff_notif = notification_options or NotificationOptions(tools_changed=True)
+            return orig_create_init(
+                notification_options=eff_notif,
+                experimental_capabilities=experimental_capabilities,
+            )
+
+        srv.create_initialization_options = _create_init_with_tools_changed  # type: ignore[method-assign]
+
+    def _compute_tool_mode_signature() -> Tuple[str, Tuple[str, ...]]:
+        mb_pol_now = resolve_effective_mindboard_policy(dispatcher.policy)
+        mb_mode_now = str(mb_pol_now.get("mode") or "solo").strip().lower()
+        names_now = tuple(
+            dispatcher.prefixed_name(sp.base_name)
+            for sp in dispatcher.active_tool_specs(readonly_only=readonly_only)
+        )
+        return mb_mode_now, names_now
+
+    prev_sig_box: List[Tuple[str, Tuple[str, ...]]] = [_compute_tool_mode_signature()]
+
+    async def _safe_send_list_changed(sess: Any) -> None:
+        with contextlib.suppress(Exception):
+            await sess.send_tool_list_changed()
+
+    def _notify_active_sessions_tools_changed() -> int:
+        with active_sessions_lock:
+            targets = [(s, session_loops.get(s)) for s in list(active_sessions)]
+        dispatched = 0
+        cur_loop: Optional[asyncio.AbstractEventLoop] = None
+        with contextlib.suppress(RuntimeError):
+            cur_loop = asyncio.get_running_loop()
+        for sess, sess_loop in targets:
+            fn = getattr(sess, "send_tool_list_changed", None)
+            if not callable(fn):
+                continue
+            target_loop = sess_loop or cur_loop
+            if target_loop is not None and target_loop.is_running():
+                if cur_loop is target_loop:
+                    target_loop.create_task(_safe_send_list_changed(sess))
+                else:
+                    asyncio.run_coroutine_threadsafe(_safe_send_list_changed(sess), target_loop)
+                dispatched += 1
+            else:
+                with contextlib.suppress(Exception):
+                    coro = fn()
+                    if asyncio.iscoroutine(coro):
+                        asyncio.run(coro)
+                    dispatched += 1
+        return dispatched
+
+    setattr(srv, "_active_mcp_sessions", active_sessions)
+    setattr(srv, "register_session_for_notifications", _register_active_session)
+    setattr(srv, "notify_tools_list_changed", _notify_active_sessions_tools_changed)
+
     def _refresh_srv_instructions(_pol: Optional[LiveRuntimePolicy] = None) -> None:
-        srv.instructions = build_server_instructions(dispatcher, dispatcher.policy, readonly_only=readonly_only)
+        srv.instructions = build_server_instructions_with_mindboard(
+            dispatcher, dispatcher.policy, readonly_only=readonly_only
+        )
+        new_sig = _compute_tool_mode_signature()
+        if new_sig != prev_sig_box[0]:
+            prev_sig_box[0] = new_sig
+            _notify_active_sessions_tools_changed()
 
     dispatcher.policy.add_policy_listener(_refresh_srv_instructions)
 
     @srv.list_tools()
     async def _handle_list_tools(req: types.ListToolsRequest) -> types.ListToolsResult:
         _ = req
+        _capture_current_request_session()
         ctx = _REQUEST_TRANSPORT_CTX.get()
         dispatcher.record_seen_epoch(ctx.session_hint)
         specs = dispatcher.active_tool_specs(
             scopes=ctx.scopes,
             readonly_only=readonly_only,
         )
+        mb_active = is_mindboard_configured_or_available(dispatcher.policy)
+        mb_pol = resolve_effective_mindboard_policy(dispatcher.policy)
+        mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+        ro_allow_post = bool(mb_pol.get("readonly_allow_post", True))
         is_ro_mode = readonly_only or not dispatcher.policy.allow_edit
         tools_list: List[types.Tool] = []
         for sp in specs:
             schema = json.loads(json.dumps(sp.input_schema))
+            if mb_active and mb_mode == "off" and sp.base_name not in ("think", "blackboard"):
+                props_d = schema.get("properties")
+                if isinstance(props_d, dict) and "session_id" in props_d:
+                    props_d.pop("session_id", None)
+                req_l = schema.get("required")
+                if isinstance(req_l, list) and "session_id" in req_l:
+                    schema["required"] = [x for x in req_l if x != "session_id"]
+            if sp.base_name == "blackboard" and readonly_only and not ro_allow_post:
+                act_p_bb = (schema.get("properties") or {}).get(sp.action_param)
+                if isinstance(act_p_bb, dict):
+                    act_p_bb["enum"] = ["inspect_board", "inspect_session"]
             if is_ro_mode:
                 act_p = (schema.get("properties") or {}).get(sp.action_param)
                 if isinstance(act_p, dict):
@@ -2037,7 +2288,9 @@ def create_lowlevel_mcp_server(
                         act_p["enum"] = [str(v) for v in cur_enum if str(v) != "rename_symbol"]
             desc = build_tool_description(sp, specs, dispatcher.policy, host_label=dispatcher.policy.device_label)
             desc = dispatcher.rewrite_prefix_in_payload(desc)
-            if readonly_only:
+            if sp.base_name in ("think", "blackboard"):
+                ann = build_annotations_for_spec(sp)
+            elif readonly_only:
                 ann = _ro_ann(sp.title, open_world=sp.open_world)
             else:
                 ann = build_annotations_for_spec(
@@ -2059,6 +2312,7 @@ def create_lowlevel_mcp_server(
 
     @srv.call_tool(validate_input=False)
     async def _handle_call_tool(name: str, arguments: Dict[str, Any]) -> types.CallToolResult:
+        _capture_current_request_session()
         ctx = _REQUEST_TRANSPORT_CTX.get()
         base_nm, _ = dispatcher.strip_prefix_and_resolve_base(name)
         ctx.active_tool_box[0] = base_nm or (name or "")
@@ -2487,6 +2741,67 @@ class McpTransportEnvelopeASGI:
             await cross_err(scope, receive, send)
             return
 
+        method = str(scope.get("method") or "GET").upper()
+        effective_receive = receive
+        if method == "POST":
+            req_chunks: List[bytes] = []
+            disconnect_msg: Optional[Dict[str, Any]] = None
+            while True:
+                msg = await receive()
+                mtype = msg.get("type")
+                if mtype == "http.request":
+                    chunk = msg.get("body", b"")
+                    if chunk:
+                        req_chunks.append(chunk)
+                    if not msg.get("more_body", False):
+                        break
+                elif mtype == "http.disconnect":
+                    disconnect_msg = msg
+                    break
+                else:
+                    break
+            raw_req_body = b"".join(req_chunks)
+            try:
+                raw_req_body.decode("utf-8")
+            except UnicodeDecodeError as ude:
+                err_payload = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32700,
+                            "message": f"Parse error: request body is not valid UTF-8 ({ude.reason} at byte {ude.start}).",
+                        },
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [
+                            (b"content-type", b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(err_payload)).encode("ascii")),
+                            (b"cache-control", b"no-store"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": err_payload, "more_body": False})
+                return
+
+            replay_sent = False
+
+            async def _replayed_receive() -> Dict[str, Any]:
+                nonlocal replay_sent
+                if not replay_sent:
+                    replay_sent = True
+                    return {"type": "http.request", "body": raw_req_body, "more_body": False}
+                if disconnect_msg is not None:
+                    return disconnect_msg
+                return await receive()
+
+            effective_receive = _replayed_receive
+
         self.policy.refresh()
         ctx = self._build_context(scope)
         wire_on = _is_wire_log_enabled(self.policy)
@@ -2496,7 +2811,7 @@ class McpTransportEnvelopeASGI:
         tok = _REQUEST_TRANSPORT_CTX.set(ctx)
 
         async def receive_wrapper() -> Dict[str, Any]:
-            msg = await receive()
+            msg = await effective_receive()
             if wire_on and msg.get("type") == "http.request":
                 b_chunk = msg.get("body", b"")
                 if b_chunk and sum(len(x) for x in req_wire_chunks) < 65536:

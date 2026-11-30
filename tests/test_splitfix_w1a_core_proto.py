@@ -581,6 +581,13 @@ def test_08_skill_renderer_mcp_tools_scope_skills_undo_history_and_cua_mode(tmp_
         assert is_band_permitted_by_scopes(sp, ["mcp:tools"]) is True
     assert len(disp.active_tool_specs(scopes=["mcp:tools"])) == 16
     assert all(sp.safety_band == SafetyBand.READONLY for sp in disp.active_tool_specs(scopes=["server:read"]))
+    prev_mb = dict(getattr(pol, "mindboard_policy", {}) or {})
+    try:
+        setattr(pol, "mindboard_policy", {**prev_mb, "mode": "collab"})
+        assert len(disp.active_tool_specs(scopes=["mcp:tools"])) == 17
+        assert all(sp.safety_band == SafetyBand.READONLY for sp in disp.active_tool_specs(scopes=["server:read"]))
+    finally:
+        setattr(pol, "mindboard_policy", prev_mb)
 
     # 3) `SkillsConfig.undo_dir()` aligns to `<state_root>/history` while reading legacy `.undo_history`
     sk_cfg = SkillsConfig(state_root=st_dir, workspace_roots=(ws_dir,), auto_discover_host_roots=False)

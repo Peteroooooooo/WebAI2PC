@@ -151,7 +151,19 @@ def test_ssh_quotes_doh_decouple_banner_probe_and_no_proxy(tmp_path: Path, monke
     assert env_clean["NO_PROXY"] == "*" and env_clean["PIP_NO_PROXY"] == "*" and "CUSTOM_PROXY" not in env_clean
 
 
-def test_consent_open_by_default_mobile_no_bridge_and_cookieless_complete_fallback(tmp_path: Path) -> None:
+def test_consent_open_by_default_mobile_no_bridge_and_cookieless_complete_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from cosmos_mcp.protocol import oauth_web as _ow
+
+    with monkeypatch.context() as mp_linux:
+        mp_linux.setattr(sys, "platform", "linux")
+        mp_linux.setenv("DISPLAY", "")
+        mp_linux.setenv("WAYLAND_DISPLAY", "")
+        ep_w = build_trusted_gateway_endpoint("https://consent-fb.workers.dev", local_port=18096)
+        assert ep_w is not None and ep_w.tunnel_mode == "workers_dev"
+        assert _ow.is_remote_hub_consent_mode(ep_w.tunnel_mode, local_port=18096) is False
+
     mob_html = render_web_consent_html(
         tier_key="tier3_workspace_dev",
         tier_label="L3",
@@ -176,8 +188,7 @@ def test_consent_open_by_default_mobile_no_bridge_and_cookieless_complete_fallba
         redirect_hosts=DEFAULT_REDIRECT_HOSTS,
         allowed_resources={pub_base, f"{pub_base}/mcp"},
         issuer=pub_base,
-        local_port=18398,
-        tunnel_mode="workers_dev",
+        local_port=18096,
         state_root=tmp_path,
     )
     routes = [

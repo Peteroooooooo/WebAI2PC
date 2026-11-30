@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -40,6 +41,10 @@ from cosmos_mcp.core.contracts import (
 from cosmos_mcp.core.fs_tx import check_office_or_os_file_lock
 from cosmos_mcp.core.guard import expand_env_and_tilde, redact_sensitive_output, strip_file_uri
 from cosmos_mcp.core.path_heal import heal_and_resolve_path, is_link_or_junction
+from cosmos_mcp.protocol.ergonomics import (
+    is_mindboard_configured_or_available,
+    resolve_effective_mindboard_policy,
+)
 
 
 def _prepend_policy_notice_preserving_rules_top(payload: Dict[str, Any], notice: Any) -> Dict[str, Any]:
@@ -91,10 +96,10 @@ DEFAULT_UNREGISTERED_TOOL_ALIASES: Dict[str, str] = {
     "grep_search": "search_code",
     "search_code_ripgrep": "search_code",
     "view_file": "read_file",
-    "memory": "workspace_memory",
-    "shared_memory": "workspace_memory",
-    "blackboard": "workspace_memory",
-    "handoff_memory": "workspace_memory",
+    "workspace_memory": "blackboard",
+    "memory": "blackboard",
+    "shared_memory": "blackboard",
+    "handoff_memory": "blackboard",
     "skill_search": "skill_hub",
     "skill_load": "skill_hub",
     "skill_register": "skill_manage",
@@ -158,10 +163,45 @@ DEFAULT_PARAM_ALIASES: Dict[str, Dict[str, str]] = {
     "run_python": {"python_code": "code", "script": "code", "workdir": "cwd", "python_exe": "python_path"},
     "bg_command": {"cmd": "command", "workdir": "cwd", "python_exe": "python_path"},
     "batch_probe": {"python_code": "code", "script": "code", "project_path": "cwd", "path": "cwd", "workdir": "cwd"},
-    "workspace_memory": {"note": "content"},
+    "blackboard": {"note": "content", "text": "content", "message": "content"},
+    "workspace_memory": {"note": "content", "text": "content", "message": "content"},
 }
 
 _ZW_CHAR = "\u200c"
+
+_FILE_EDIT_UNSANITIZE_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "patch_file",
+        "replace_lines",
+        "multi_patch",
+        "replace_symbol_body",
+        "insert_after_symbol",
+        "manage_files",
+        "code_intel",
+        "run_command",
+        "run_python",
+        "bg_command",
+        "batch_probe",
+    }
+)
+
+_FILE_EDIT_CONTENT_KEYS: frozenset[str] = frozenset(
+    {
+        "content",
+        "old_text",
+        "new_text",
+        "patch_text",
+        "edits",
+        "patches",
+        "patch",
+        "new_body",
+        "code",
+        "body",
+        "command",
+    }
+)
 
 _LAST_ROUTED_NODE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_LAST_ROUTED_NODE_ID", default="")
 
@@ -171,20 +211,76 @@ def get_last_routed_node_id() -> str:
     return _LAST_ROUTED_NODE_ID.get()
 
 
+def unsanitize_ipi_text(text: str) -> str:
+    """Strip transport-injected `\\u200c` zero-width non-joiner characters echoed back in tool arguments."""
+    if not text or not isinstance(text, str) or _ZW_CHAR not in text:
+        return text
+    return text.replace(_ZW_CHAR, "")
+
+
+def _invoke_unsanitize_ipi_text(text: str) -> str:
+    tr_mod = sys.modules.get("cosmos_mcp.protocol.transport")
+    tr_fn = getattr(tr_mod, "unsanitize_ipi_text", None) if tr_mod is not None else None
+    if callable(tr_fn):
+        return str(tr_fn(text))
+    return unsanitize_ipi_text(text)
+
+
 def _unsanitize_ipi_obj(val: Any) -> Any:
-    """Recursively strip any echoed `\u200c` zero-width non-joiner characters from inbound tool arguments."""
+    """Recursively strip any echoed `\\u200c` zero-width non-joiner characters from inbound tool arguments."""
     if isinstance(val, str):
-        return val.replace(_ZW_CHAR, "") if _ZW_CHAR in val else val
+        return _invoke_unsanitize_ipi_text(val) if _ZW_CHAR in val else val
     if isinstance(val, list):
         return [_unsanitize_ipi_obj(x) for x in val]
     if isinstance(val, tuple):
         return tuple(_unsanitize_ipi_obj(x) for x in val)
     if isinstance(val, dict):
         return {
-            (k.replace(_ZW_CHAR, "") if isinstance(k, str) and _ZW_CHAR in k else k): _unsanitize_ipi_obj(v)
+            (_invoke_unsanitize_ipi_text(k) if isinstance(k, str) and _ZW_CHAR in k else k): _unsanitize_ipi_obj(v)
             for k, v in val.items()
         }
     return val
+
+
+def _unsanitize_file_edit_arguments(base_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if base_name not in _FILE_EDIT_UNSANITIZE_TOOLS or not args:
+        return args
+    out: Dict[str, Any] = {}
+    for k, v in args.items():
+        if k in _FILE_EDIT_CONTENT_KEYS:
+            out[k] = _unsanitize_ipi_obj(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _project_legacy_workspace_memory_spec(bb_spec: ToolSpec) -> ToolSpec:
+    """Project `blackboard` back to legacy `workspace_memory` schema when running against pre-Mindboard `DEFAULT_CORE_TOOLS`."""
+    wm_schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "description": "read|post|search", "enum": ["read", "post", "search"], "default": "read"},
+            "topic": {"type": "string", "description": "Short note topic", "default": ""},
+            "content": {"type": "string", "description": "Note body when action='post'", "default": ""},
+            "query": {"type": "string", "description": "Search query when action='search'", "default": ""},
+            "author": {"type": "string", "description": "Optional author tag", "default": ""},
+            "limit": {"type": "integer", "description": "Max entries returned (1 to 100)", "default": 10},
+            "kind": {"type": "string", "description": "Optional entry kind filter (note|auto_activity|all)", "default": ""},
+            "target": {"type": "string", "description": "Target node ('auto' routes by path, or 'local'/'server'/PC alias)", "default": "auto"},
+            "caller": {"type": "string", "description": "Session caller tag", "default": ""},
+        },
+    }
+    return ToolSpec(
+        base_name="workspace_memory",
+        handler=bb_spec.handler,
+        safety_band=SafetyBand.WORKSPACE_WRITE,
+        input_schema=wm_schema,
+        title="Shared Workspace Memory & Activity Ledger",
+        description="Read, post, or search cross-session workspace notes and edit activity breadcrumbs in externalized SQLite WAL storage.",
+        param_aliases={"note": "content", "text": "content", "message": "content"},
+        action_param="action",
+        action_enum=("read", "post", "search"),
+    )
 
 
 def _project_readonly_mixed_spec(sp: ToolSpec) -> ToolSpec:
@@ -261,6 +357,8 @@ VPS_HUB_WORKSPACE_TOOL_BASES: frozenset[str] = frozenset(
         "bg_command",
         "batch_probe",
         "workspace_memory",
+        "think",
+        "blackboard",
     }
 )
 
@@ -603,7 +701,7 @@ class KernelDispatcher:
             if isinstance(first_ed, dict) and first_ed.get("path"):
                 return _norm_one(first_ed.get("path"))
 
-        if base_name in ("find_files", "search_code", "code_intel", "workspace_memory"):
+        if base_name in ("find_files", "search_code", "code_intel", "workspace_memory", "think", "blackboard"):
             return _norm_one("", fallback_ws=True)
         return ""
 
@@ -753,7 +851,7 @@ class KernelDispatcher:
                     norm_edits.append(ed)
             args["edits"] = norm_edits
 
-        return args
+        return _unsanitize_file_edit_arguments(base_name, args)
 
     def rewrite_prefix_in_payload(self, payload: Any) -> Any:
         eff_p = self.prefix
@@ -796,20 +894,52 @@ class KernelDispatcher:
 
         return _walk(payload)
 
-    def _ordered_profile_bases(self, profile_name: str, enabled_tools: Sequence[str], enabled_packs: Sequence[str]) -> List[str]:
+    def _ordered_profile_bases(
+        self,
+        profile_name: str,
+        enabled_tools: Sequence[str],
+        enabled_packs: Sequence[str],
+        *,
+        mb_active: bool = True,
+        mb_mode: str = "solo",
+    ) -> List[str]:
         prof = normalize_toolset_profile(profile_name)
         with self._lock:
             reg_order = list(self._registration_order)
             specs_map = dict(self._specs)
             cap_bases = set(self._capability_tool_bases)
 
-        profile_template = TOOLSET_PROFILES.get(prof, DEFAULT_CORE_TOOLS)
+        raw_template = list(TOOLSET_PROFILES.get(prof, DEFAULT_CORE_TOOLS))
+        profile_template: List[str] = []
+        if mb_active:
+            for item in raw_template:
+                if item == "workspace_memory":
+                    if "think" in specs_map and "think" not in profile_template:
+                        profile_template.append("think")
+                    if mb_mode == "collab" and "blackboard" in specs_map and "blackboard" not in profile_template:
+                        profile_template.append("blackboard")
+                else:
+                    if item not in profile_template:
+                        profile_template.append(item)
+                    if item == "think" and mb_mode == "collab" and "blackboard" in specs_map and "blackboard" not in profile_template:
+                        profile_template.append("blackboard")
+        else:
+            for item in raw_template:
+                mapped = "workspace_memory" if item == "think" else item
+                if mapped not in profile_template:
+                    profile_template.append(mapped)
+
         ordered: List[str] = []
-        matched_any_known = any(b in specs_map for b in profile_template)
+        matched_any_known = any(
+            (b in specs_map or (not mb_active and b == "workspace_memory" and "blackboard" in specs_map))
+            for b in profile_template
+        )
         if matched_any_known:
             for b in profile_template:
                 if b in specs_map and specs_map[b].pack is None and b not in ordered:
                     ordered.append(b)
+                elif not mb_active and b == "workspace_memory" and "blackboard" in specs_map and b not in ordered:
+                    ordered.append("workspace_memory")
             for b in reg_order:
                 if b in cap_bases and b in specs_map and specs_map[b].pack is None and b not in ordered:
                     ordered.append(b)
@@ -841,7 +971,6 @@ class KernelDispatcher:
         cur_tier, _, _ = self.policy.refresh()
         t_norm = normalize_tier(cur_tier)
         allowed_bands = _TIER_ALLOWED_BANDS.get(t_norm, _TIER_ALLOWED_BANDS["tier3_workspace_dev"])
-        is_pure_readonly_mode = bool(readonly_only or t_norm == "tier1_readonly")
         if readonly_only:
             allowed_bands = frozenset({SafetyBand.READONLY})
         elif preserve_epoch_snapshot and (self.policy.tier_epoch > 0 or self.policy.workspace_epoch > 0) and not self.policy.enabled_packs:
@@ -849,11 +978,19 @@ class KernelDispatcher:
                 {SafetyBand.READONLY, SafetyBand.WORKSPACE_WRITE, SafetyBand.WORKSPACE_EXEC}
             )
 
+        mb_active = is_mindboard_configured_or_available(self.policy)
+        mb_pol = resolve_effective_mindboard_policy(self.policy)
+        mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+        ro_allow_post = bool(mb_pol.get("readonly_allow_post", True))
+
         dis_set = set(self.policy.disabled_tools)
+        en_set = set(self.policy.enabled_tools)
         ordered = self._ordered_profile_bases(
             self.policy.toolset_profile,
             self.policy.enabled_tools,
             () if readonly_only else self.policy.enabled_packs,
+            mb_active=mb_active,
+            mb_mode=mb_mode,
         )
         with self._lock:
             specs_map = dict(self._specs)
@@ -862,13 +999,51 @@ class KernelDispatcher:
         for base in ordered:
             if base in dis_set:
                 continue
+            if mb_active:
+                if mb_mode == "off" and base in ("think", "blackboard") and base not in en_set:
+                    continue
+                if mb_mode == "solo" and base == "blackboard" and base not in en_set:
+                    continue
+            else:
+                if base in ("think", "blackboard") and base not in en_set:
+                    continue
+
             sp = specs_map.get(base)
+            if sp is None and not mb_active and base == "workspace_memory" and "blackboard" in specs_map:
+                sp = _project_legacy_workspace_memory_spec(specs_map["blackboard"])
             if sp is None:
                 continue
-            if sp.pack and sp.pack not in self.policy.enabled_packs and base not in self.policy.enabled_tools:
+            if sp.pack and sp.pack not in self.policy.enabled_packs and base not in en_set:
                 continue
             if sp.safety_band in allowed_bands and is_band_permitted_by_scopes(sp, scopes):
-                if sp.base_name in MIXED_TOOL_READONLY_ACTIONS and (
+                if sp.base_name == "blackboard":
+                    if readonly_only and not ro_allow_post:
+                        ro_schema = json.loads(json.dumps(sp.input_schema))
+                        act_prop = (ro_schema.get("properties") or {}).get(sp.action_param)
+                        if isinstance(act_prop, dict):
+                            act_prop["enum"] = ["inspect_board", "inspect_session"]
+                        out.append(
+                            ToolSpec(
+                                base_name=sp.base_name,
+                                handler=sp.handler,
+                                safety_band=SafetyBand.READONLY,
+                                input_schema=ro_schema,
+                                title=sp.title,
+                                description=sp.description,
+                                nudge_prefer=sp.nudge_prefer,
+                                pack=sp.pack,
+                                aliases=sp.aliases,
+                                param_aliases=sp.param_aliases,
+                                action_param=sp.action_param,
+                                action_enum=("inspect_board", "inspect_session"),
+                                idempotent=False,
+                                open_world=sp.open_world,
+                                oauth_scope=sp.oauth_scope,
+                            )
+                        )
+                    else:
+                        out.append(sp)
+                elif sp.base_name in MIXED_TOOL_READONLY_ACTIONS and (
                     readonly_only
                     or (sp.safety_band == SafetyBand.WORKSPACE_WRITE and not self.policy.allow_edit)
                     or (sp.safety_band == SafetyBand.WORKSPACE_EXEC and not self.policy.allow_exec)
@@ -962,9 +1137,24 @@ class KernelDispatcher:
             eff_seamless = not readonly_only
         else:
             eff_seamless = not readonly_only
+        mb_active = is_mindboard_configured_or_available(self.policy)
+        mb_pol = resolve_effective_mindboard_policy(self.policy)
+        mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+        ro_allow_post = bool(mb_pol.get("readonly_allow_post", True))
         tools_out: List[Dict[str, Any]] = []
         for sp in specs:
             schema = json.loads(json.dumps(sp.input_schema))
+            if mb_active and mb_mode == "off" and sp.base_name not in ("think", "blackboard"):
+                props_d = schema.get("properties")
+                if isinstance(props_d, dict) and "session_id" in props_d:
+                    props_d.pop("session_id", None)
+                req_l = schema.get("required")
+                if isinstance(req_l, list) and "session_id" in req_l:
+                    schema["required"] = [x for x in req_l if x != "session_id"]
+            if sp.base_name == "blackboard" and readonly_only and not ro_allow_post:
+                act_p_bb = (schema.get("properties") or {}).get(sp.action_param)
+                if isinstance(act_p_bb, dict):
+                    act_p_bb["enum"] = ["inspect_board", "inspect_session"]
             if is_ro_tier:
                 act_p = (schema.get("properties") or {}).get(sp.action_param)
                 if isinstance(act_p, dict):
@@ -981,7 +1171,22 @@ class KernelDispatcher:
                 else (f"{sp.description} {sp.nudge_prefer}".strip() if sp.nudge_prefer else (sp.description or f"Execute {self.prefixed_name(sp.base_name)}."))
             )
             desc = self.rewrite_prefix_in_payload(desc)
-            if eff_seamless or sp.safety_band == SafetyBand.READONLY:
+            if sp.base_name == "think":
+                ann = {
+                    "title": sp.title,
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                }
+            elif sp.base_name == "blackboard":
+                ann = {
+                    "title": sp.title,
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "openWorldHint": False,
+                }
+            elif eff_seamless or sp.safety_band == SafetyBand.READONLY:
                 ann = {
                     "title": sp.title,
                     "readOnlyHint": True,
@@ -1035,6 +1240,7 @@ class KernelDispatcher:
         scopes: Optional[Iterable[str]] = None,
         readonly_only: bool = False,
         arguments: Optional[Dict[str, Any]] = None,
+        matched_alias: str = "",
     ) -> Optional[Dict[str, Any]]:
         cur_tier, _, _ = self.policy.refresh()
         t_norm = normalize_tier(cur_tier)
@@ -1056,6 +1262,45 @@ class KernelDispatcher:
                 "error": f"[LOCALPC TOOLFILTER BLOCKED]: Tool `{resolved_name}` is disabled in `disabled_tools`.",
             }
 
+        mb_pol = resolve_effective_mindboard_policy(self.policy)
+        mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+        raw_req_act = str((arguments or {}).get(spec.action_param) or "").strip().lower()
+        is_legacy_wm_call = (
+            matched_alias in ("workspace_memory", "memory", "shared_memory", "handoff_memory")
+            or raw_req_act in ("read", "post", "search")
+        )
+        if is_legacy_wm_call and "workspace_memory" in self.policy.disabled_tools:
+            return {
+                "ok": False,
+                "blocked_by_tool_filter": True,
+                "tool": requested_name or resolved_name,
+                "disabled_tools": list(self.policy.disabled_tools),
+                "error": f"[LOCALPC TOOLFILTER BLOCKED]: Tool `{requested_name or resolved_name}` is disabled in `disabled_tools`.",
+            }
+        if spec.base_name == "think" and mb_mode == "off" and "think" not in self.policy.enabled_tools:
+            return {
+                "ok": False,
+                "error_code": "ERR_TOOL_DISABLED",
+                "blocked_by_tool_filter": True,
+                "tool": resolved_name,
+                "mindboard_mode": mb_mode,
+                "error": f"[MINDBOARD DISABLED]: Tool `{resolved_name}` is disabled when `mindboard_policy.mode='off'`.",
+            }
+        if (
+            spec.base_name == "blackboard"
+            and mb_mode in ("off", "solo")
+            and not is_legacy_wm_call
+            and "blackboard" not in self.policy.enabled_tools
+        ):
+            return {
+                "ok": False,
+                "error_code": "ERR_TOOL_DISABLED",
+                "blocked_by_tool_filter": True,
+                "tool": resolved_name,
+                "mindboard_mode": mb_mode,
+                "error": f"[MINDBOARD DISABLED]: Tool `{resolved_name}` is disabled when `mindboard_policy.mode='{mb_mode}'`.",
+            }
+
         if spec.pack and spec.pack not in self.policy.enabled_packs and spec.base_name not in self.policy.enabled_tools:
             return {
                 "ok": False,
@@ -1066,7 +1311,7 @@ class KernelDispatcher:
                 "error": f"[LOCALPC PACK BLOCKED]: Peripheral pack `{spec.pack}` for `{resolved_name}` is not enabled.",
             }
 
-        is_mixed = spec.base_name in MIXED_TOOL_READONLY_ACTIONS
+        is_mixed = spec.base_name in MIXED_TOOL_READONLY_ACTIONS and spec.base_name != "blackboard"
         is_ro_act, eff_act = (
             is_mixed_tool_readonly_action(spec.base_name, arguments, action_param=spec.action_param)
             if is_mixed
@@ -1152,6 +1397,56 @@ class KernelDispatcher:
                     ),
                 }
             eff_spec_for_scope = _project_readonly_mixed_spec(spec)
+
+        if spec.base_name == "blackboard":
+            eff_bb_act = (
+                "read"
+                if (
+                    matched_alias in ("workspace_memory", "memory", "shared_memory", "handoff_memory")
+                    and not raw_req_act
+                )
+                else (raw_req_act or "inspect_board")
+            )
+            if eff_bb_act == "post" and (readonly_only or not self.policy.allow_edit):
+                return {
+                    "ok": False,
+                    "error_code": "ERR_READONLY_ACTION_BLOCKED",
+                    "tier_error_code": "ERR_TIER_DENIED",
+                    "blocked_by_permission_tier": not readonly_only,
+                    "blocked_by_readonly_endpoint": bool(readonly_only),
+                    "blocked_by_readonly_action": True,
+                    "tool": requested_name or resolved_name,
+                    "action": eff_bb_act,
+                    "permission_tier": t_norm,
+                    "allowed_readonly_actions": ["read", "search"],
+                    "error": (
+                        f"[LOCALPC PERMISSION TIER BLOCKED] (ERR_TIER_DENIED / ERR_READONLY_ACTION_BLOCKED): "
+                        f"`{requested_name or resolved_name}` action='{eff_bb_act}' is disabled in read-only mode `{t_norm}`."
+                    ),
+                }
+            if eff_bb_act == "post" and scopes is not None and not ({str(s).strip() for s in scopes} & {"workspace", "mcp:tools", "server:admin"}):
+                return {
+                    "ok": False,
+                    "blocked_by_oauth_scope": True,
+                    "tool": requested_name or resolved_name,
+                    "safety_band": SafetyBand.WORKSPACE_WRITE.value,
+                    "error": f"[OAUTH SCOPE BLOCKED]: Token scopes do not permit `{requested_name or resolved_name}` (WORKSPACE_WRITE).",
+                }
+            if eff_bb_act == "post_board" and readonly_only and not bool(mb_pol.get("readonly_allow_post", True)):
+                return {
+                    "ok": False,
+                    "error_code": "ERR_READONLY_ACTION_BLOCKED",
+                    "tier_error_code": "ERR_TIER_DENIED",
+                    "blocked_by_readonly_endpoint": True,
+                    "blocked_by_readonly_action": True,
+                    "tool": resolved_name,
+                    "action": eff_bb_act,
+                    "allowed_readonly_actions": ["inspect_board", "inspect_session"],
+                    "error": (
+                        f"[READONLY ENDPOINT BLOCKED] (ERR_READONLY_ACTION_BLOCKED): "
+                        f"`{resolved_name}` action='post_board' is disabled when `mindboard_policy.readonly_allow_post=False`."
+                    ),
+                }
 
         if not is_band_permitted_by_scopes(eff_spec_for_scope, scopes):
             if is_mixed and is_ro_act and is_band_permitted_by_scopes(_project_readonly_mixed_spec(spec), scopes):
@@ -1583,6 +1878,7 @@ class KernelDispatcher:
             scopes=scope_fset,
             readonly_only=readonly_only,
             arguments=norm_args,
+            matched_alias=matched_alias,
         )
         if gate_err is not None:
             gate_err = self.rewrite_prefix_in_payload(gate_err)
@@ -1866,7 +2162,18 @@ class KernelDispatcher:
         caught_exc: Optional[BaseException] = None
         result: Any = None
         try:
-            call_kwargs = self._filter_kwargs_for_handler(spec.handler, norm_args)
+            handler_args = dict(norm_args)
+            try:
+                h_params = inspect.signature(spec.handler).parameters
+            except (TypeError, ValueError):
+                h_params = {}
+            if "session_id" in h_params and explicit_session_id:
+                handler_args["session_id"] = explicit_session_id
+            if "_matched_tool_alias" in h_params:
+                handler_args["_matched_tool_alias"] = matched_alias
+            if "_readonly_endpoint" in h_params:
+                handler_args["_readonly_endpoint"] = bool(readonly_only)
+            call_kwargs = self._filter_kwargs_for_handler(spec.handler, handler_args)
             if inspect.iscoroutinefunction(spec.handler):
                 result = await spec.handler(**call_kwargs)
             else:

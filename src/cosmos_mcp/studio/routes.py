@@ -95,6 +95,32 @@ from cosmos_mcp.core.fs_tx import (
 )
 from cosmos_mcp.core.proc import verify_pid_alive
 import cosmos_mcp.core.config as _core_cfg
+
+try:
+    from ..core import mindboard as _mindboard  # type: ignore[attr-defined]
+except Exception:
+    _mindboard = None  # type: ignore[assignment]
+
+MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
+MINDBOARD_ISOLATIONS: Tuple[str, ...] = ("per_workspace", "global")
+MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "strict")
+MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
+MINDBOARD_PIGGYBACK_MODES: Tuple[str, ...] = ("all_tools", "mindboard_only", "off")
+MINDBOARD_SCOPE_GUARDS: Tuple[str, ...] = ("record_only", "lock_initial")
+MINDBOARD_MIN_PIGGYBACK_CHARS: int = 256
+MINDBOARD_MAX_PIGGYBACK_CHARS: int = 32000
+
+DEFAULT_MINDBOARD_POLICY: Dict[str, Any] = {
+    "mode": "solo",
+    "isolation": "per_workspace",
+    "session_id_policy": "auto",
+    "instructions_mode": "on_demand",
+    "piggyback_mode": "all_tools",
+    "max_piggyback_chars": 4000,
+    "readonly_allow_post": True,
+    "scope_guard": "record_only",
+}
+
 from cosmos_mcp.launcher import cf_workers_gateway as cfgw
 from cosmos_mcp.launcher import updater as _updater_mod
 from cosmos_mcp.launcher.autostart import disable_autostart, enable_autostart, get_autostart_status
@@ -1943,6 +1969,7 @@ _AUTHORITATIVE_POLICY_ONLY_KEYS: frozenset[str] = frozenset(
         "scan_host_global_skills",
         "project_rules_mode",
         "auto_inject_project_rules",
+        "mindboard_policy",
         "tray_enabled",
         "tool_prefix",
         "device_label",
@@ -1994,6 +2021,430 @@ def _read_saved_extra_cfg(policy: LiveRuntimePolicy) -> Dict[str, Any]:
             except Exception:
                 continue
     return merged
+
+
+def _resolve_mindboard_module() -> Any:
+    if _mindboard is not None:
+        return _mindboard
+    try:
+        from ..core import mindboard as _dyn_mb  # type: ignore[attr-defined]
+
+        return _dyn_mb
+    except Exception:
+        return None
+
+
+def _normalize_mindboard_policy(
+    raw: Any,
+    *,
+    base: Optional[Mapping[str, Any]] = None,
+    strict: bool = False,
+    apply_collab_linkage: bool = False,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = dict(DEFAULT_MINDBOARD_POLICY)
+    if isinstance(base, Mapping) and base is not raw:
+        base_norm = _normalize_mindboard_policy(base, strict=False, apply_collab_linkage=False)
+        out.update(base_norm)
+
+    if raw is None:
+        return out
+    if not isinstance(raw, Mapping):
+        if strict:
+            raise ValueError("mindboard_policy 必须是 JSON 对象。")
+        return out
+
+    if strict:
+        unknown_keys = [str(k) for k in raw.keys() if str(k) not in DEFAULT_MINDBOARD_POLICY]
+        if unknown_keys:
+            raise ValueError(f"未知的思考工作台策略字段：{', '.join(unknown_keys)}")
+
+    prev_mode = str(out.get("mode") or "solo")
+
+    enum_specs: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("mode", MINDBOARD_MODES),
+        ("isolation", MINDBOARD_ISOLATIONS),
+        ("session_id_policy", MINDBOARD_SESSION_ID_POLICIES),
+        ("instructions_mode", MINDBOARD_INSTRUCTIONS_MODES),
+        ("piggyback_mode", MINDBOARD_PIGGYBACK_MODES),
+        ("scope_guard", MINDBOARD_SCOPE_GUARDS),
+    )
+    for key, allowed in enum_specs:
+        if key in raw and raw[key] is not None:
+            cand = str(raw[key]).strip().lower()
+            if cand in allowed:
+                out[key] = cand
+            elif strict:
+                raise ValueError(f"非法的 {key} 取值 `{raw[key]}`（可选值：{', '.join(allowed)}）。")
+
+    if "max_piggyback_chars" in raw and raw["max_piggyback_chars"] is not None:
+        raw_chars = raw["max_piggyback_chars"]
+        if isinstance(raw_chars, bool):
+            if strict:
+                raise ValueError("max_piggyback_chars 必须是 256..32000 之间的整数。")
+        else:
+            try:
+                parsed_chars = int(raw_chars)
+            except (TypeError, ValueError) as exc:
+                if strict:
+                    raise ValueError("max_piggyback_chars 必须是 256..32000 之间的整数。") from exc
+                parsed_chars = int(out["max_piggyback_chars"])
+            if strict and (
+                parsed_chars < MINDBOARD_MIN_PIGGYBACK_CHARS
+                or parsed_chars > MINDBOARD_MAX_PIGGYBACK_CHARS
+            ):
+                raise ValueError(
+                    f"max_piggyback_chars 必须在 {MINDBOARD_MIN_PIGGYBACK_CHARS}..{MINDBOARD_MAX_PIGGYBACK_CHARS} 之间。"
+                )
+            out["max_piggyback_chars"] = max(
+                MINDBOARD_MIN_PIGGYBACK_CHARS,
+                min(MINDBOARD_MAX_PIGGYBACK_CHARS, parsed_chars),
+            )
+
+    if "readonly_allow_post" in raw and raw["readonly_allow_post"] is not None:
+        raw_ro = raw["readonly_allow_post"]
+        if strict:
+            if isinstance(raw_ro, bool):
+                out["readonly_allow_post"] = raw_ro
+            elif isinstance(raw_ro, int) and raw_ro in (0, 1):
+                out["readonly_allow_post"] = bool(raw_ro)
+            elif isinstance(raw_ro, str) and raw_ro.strip().lower() in (
+                "true",
+                "false",
+                "1",
+                "0",
+                "yes",
+                "no",
+                "on",
+                "off",
+            ):
+                out["readonly_allow_post"] = parse_bool_flag(raw_ro, default=True)
+            else:
+                raise ValueError("readonly_allow_post 必须是布尔值。")
+        else:
+            out["readonly_allow_post"] = parse_bool_flag(raw_ro, default=True)
+
+    if apply_collab_linkage and "mode" in raw and out["mode"] == "collab" and prev_mode != "collab":
+        if "session_id_policy" not in raw and out["session_id_policy"] == "auto":
+            out["session_id_policy"] = "nudge"
+        if "instructions_mode" not in raw and out["instructions_mode"] == "off":
+            out["instructions_mode"] = "on_demand"
+
+    return out
+
+
+def _policy_has_native_mindboard_support(policy: Any) -> bool:
+    if callable(getattr(policy, "update_mindboard_policy", None)):
+        return True
+    try:
+        return "mindboard_policy" in inspect.signature(policy.persist_changes).parameters
+    except Exception:
+        return False
+
+
+def _get_effective_mindboard_policy(
+    policy: LiveRuntimePolicy,
+    extra_cfg: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    if not _policy_has_native_mindboard_support(policy):
+        cfg_p = getattr(policy, "cfg_path", None)
+        if cfg_p is None and getattr(policy, "state_root", None) is not None:
+            cfg_p = resolve_service_cfg_path(policy.state_root, policy.eff_prefix)
+        if cfg_p is not None:
+            try:
+                p_obj = Path(cfg_p)
+                if p_obj.is_file():
+                    st = p_obj.stat()
+                    cur_sig = f"{st.st_mtime_ns}:{st.st_size}"
+                    if cur_sig != getattr(policy, "_studio_mb_cfg_sig", None):
+                        src_doc = extra_cfg if isinstance(extra_cfg, Mapping) else _read_saved_extra_cfg(policy)
+                        disk_mb = src_doc.get("mindboard_policy") if isinstance(src_doc, Mapping) else None
+                        if isinstance(disk_mb, Mapping):
+                            setattr(
+                                policy,
+                                "mindboard_policy",
+                                _normalize_mindboard_policy(disk_mb, strict=False),
+                            )
+                        setattr(policy, "_studio_mb_cfg_sig", cur_sig)
+            except Exception:
+                pass
+
+    raw_pol = getattr(policy, "mindboard_policy", None)
+    if isinstance(raw_pol, Mapping):
+        return _normalize_mindboard_policy(raw_pol, strict=False)
+    if isinstance(extra_cfg, Mapping) and isinstance(extra_cfg.get("mindboard_policy"), Mapping):
+        return _normalize_mindboard_policy(extra_cfg.get("mindboard_policy"), strict=False)
+    return dict(DEFAULT_MINDBOARD_POLICY)
+
+
+def _save_mindboard_policy(policy: LiveRuntimePolicy, patch_doc: Mapping[str, Any]) -> Dict[str, Any]:
+    cur_mb = _get_effective_mindboard_policy(policy)
+    next_mb = _normalize_mindboard_policy(
+        patch_doc,
+        base=cur_mb,
+        strict=True,
+        apply_collab_linkage=True,
+    )
+    upd_fn = getattr(policy, "update_mindboard_policy", None)
+    if callable(upd_fn):
+        try:
+            upd_fn(dict(next_mb))
+        except TypeError:
+            upd_fn(**next_mb)
+        return _get_effective_mindboard_policy(policy)
+
+    try:
+        has_kw = "mindboard_policy" in inspect.signature(policy.persist_changes).parameters
+    except Exception:
+        has_kw = False
+
+    if has_kw:
+        policy.persist_changes(mindboard_policy=dict(next_mb))  # type: ignore[call-arg]
+        return _get_effective_mindboard_policy(policy)
+
+    if policy.cfg_path is None and getattr(policy, "state_root", None) is not None:
+        policy.cfg_path = resolve_service_cfg_path(policy.state_root, policy.eff_prefix)
+
+    setattr(policy, "mindboard_policy", dict(next_mb))
+    try:
+        policy.persist_changes(extra_patch={"mindboard_policy": dict(next_mb)})
+    except BaseException:
+        setattr(policy, "mindboard_policy", dict(cur_mb))
+        raise
+
+    if policy.cfg_path is not None and Path(policy.cfg_path).is_file():
+        with contextlib.suppress(OSError):
+            st = Path(policy.cfg_path).stat()
+            setattr(policy, "_studio_mb_cfg_sig", f"{st.st_mtime_ns}:{st.st_size}")
+    return dict(next_mb)
+
+
+def _format_mindboard_policy_toast(patch_doc: Mapping[str, Any], saved_mb: Mapping[str, Any]) -> str:
+    if set(patch_doc.keys()) <= {"mode", "session_id_policy", "instructions_mode"} and "mode" in patch_doc:
+        m = str(saved_mb.get("mode") or "solo")
+        if m == "off":
+            return "思考工作台已切换为：关闭（纯净模式）"
+        if m == "collab":
+            return "思考工作台已切换为：多会话协同"
+        return "思考工作台已切换为：单人慢思考（默认）"
+    return "思考工作台与跨会话协同策略已更新"
+
+
+def _call_mb_flexible(fn: Callable[..., Any], *pos_args: Any, **kw_args: Any) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*pos_args, **kw_args)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*pos_args, **kw_args)
+    filtered = {k: v for k, v in kw_args.items() if k in params}
+    return fn(*pos_args, **filtered)
+
+
+def _call_mb_with_db_path(fn: Callable[..., Any], db_path: Any, **kw_args: Any) -> Any:
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        if has_var_pos or (
+            params
+            and params[0].kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ):
+            eff_kw = kw_args if has_var_kw else {k: v for k, v in kw_args.items() if k in sig.parameters}
+            return fn(db_path, **eff_kw)
+        kw_with_db = {"db_path": db_path, **kw_args}
+        eff_kw = kw_with_db if has_var_kw else {k: v for k, v in kw_with_db.items() if k in sig.parameters}
+        return fn(**eff_kw)
+    except (TypeError, ValueError):
+        return fn(db_path, **kw_args)
+
+
+def _resolve_mindboard_scope_key(policy: LiveRuntimePolicy, mb_pol: Mapping[str, Any]) -> str:
+    iso = str(mb_pol.get("isolation") or "per_workspace")
+    if iso == "global":
+        return "global"
+    ws = str(getattr(policy, "primary_workspace", "") or "")
+    return f"ws:{os.path.normcase(ws)}"
+
+
+def _resolve_mindboard_db_for_studio(
+    mb_mod: Any,
+    policy: LiveRuntimePolicy,
+    mb_pol: Mapping[str, Any],
+) -> Any:
+    res_fn = getattr(mb_mod, "resolve_mindboard_db_path", None)
+    ws_root = getattr(policy, "primary_workspace", None)
+    iso = str(mb_pol.get("isolation") or "per_workspace")
+    if callable(res_fn):
+        return _call_mb_flexible(
+            res_fn,
+            state_root=policy.state_root,
+            workspace_root=ws_root,
+            isolation=iso,
+        )
+    base_dir = Path(policy.state_root) / "mindboard"
+    if iso == "global" or ws_root is None:
+        return base_dir / "global.sqlite3"
+    ws_hash = hashlib.sha256(os.path.normcase(str(ws_root)).encode("utf-8")).hexdigest()[:16]
+    return base_dir / f"ws_{ws_hash}.sqlite3"
+
+
+def _collect_mindboard_overview(
+    policy: LiveRuntimePolicy,
+    mb_pol: Mapping[str, Any],
+    *,
+    fallback_store: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
+    max_sessions: int = 30,
+    max_messages: int = 30,
+) -> Dict[str, Any]:
+    cap_s = max(1, min(100, int(max_sessions or 30)))
+    cap_m = max(1, min(100, int(max_messages or 30)))
+    mb_mod = _resolve_mindboard_module()
+    if mb_mod is not None:
+        exp_fn = getattr(mb_mod, "export_mindboard_snapshot", None)
+        if callable(exp_fn):
+            db_path = _resolve_mindboard_db_for_studio(mb_mod, policy, mb_pol)
+            raw_snap = _call_mb_with_db_path(
+                exp_fn,
+                db_path,
+                max_sessions=cap_s,
+                max_messages=cap_m,
+            )
+            if isinstance(raw_snap, Mapping):
+                sessions_list = list(raw_snap.get("sessions") or [])[:cap_s]
+                raw_msgs = (
+                    raw_snap.get("messages")
+                    if raw_snap.get("messages") is not None
+                    else raw_snap.get("public_posts")
+                )
+                messages_list = list(raw_msgs or [])[:cap_m]
+                public_posts_list = (
+                    list(raw_snap.get("public_posts") or [])[:cap_m]
+                    if raw_snap.get("public_posts") is not None
+                    else list(messages_list)
+                )
+                return {
+                    **dict(raw_snap),
+                    "ok": True,
+                    "backend_available": True,
+                    "isolation": str(mb_pol.get("isolation") or "per_workspace"),
+                    "mindboard_policy": dict(mb_pol),
+                    "sessions": sessions_list,
+                    "messages": messages_list,
+                    "public_posts": public_posts_list,
+                }
+
+    scope_key = _resolve_mindboard_scope_key(policy, mb_pol)
+    slot = (fallback_store or {}).get(scope_key) or {}
+    fb_sessions = list(slot.get("sessions") or [])[:cap_s]
+    fb_messages = list(slot.get("messages") or [])[:cap_m]
+    return {
+        "ok": True,
+        "backend_available": False,
+        "isolation": str(mb_pol.get("isolation") or "per_workspace"),
+        "mindboard_policy": dict(mb_pol),
+        "sessions": fb_sessions,
+        "messages": fb_messages,
+        "public_posts": list(fb_messages),
+    }
+
+
+def _post_mindboard_human_annotation(
+    policy: LiveRuntimePolicy,
+    mb_pol: Mapping[str, Any],
+    *,
+    target_id: str,
+    content: str,
+    unlock_scope: bool = False,
+    fallback_store: Optional[Dict[str, Dict[str, List[Dict[str, Any]]]]] = None,
+) -> Dict[str, Any]:
+    mb_mod = _resolve_mindboard_module()
+    if mb_mod is not None:
+        db_path = _resolve_mindboard_db_for_studio(mb_mod, policy, mb_pol)
+        post_fn = getattr(mb_mod, "post_human_annotation", None)
+        if callable(post_fn):
+            res = _call_mb_with_db_path(
+                post_fn,
+                db_path,
+                target_id=target_id,
+                session_id=target_id,
+                content=content,
+                unlock_scope=bool(unlock_scope),
+            )
+            return dict(res) if isinstance(res, Mapping) else {"ok": True, "result": res}
+
+        bb_fn = getattr(mb_mod, "run_blackboard", None)
+        if callable(bb_fn):
+            bb_res = _call_mb_flexible(
+                bb_fn,
+                action="post_board",
+                session_id="human",
+                to_ids=[target_id],
+                content=content,
+                db_path=db_path,
+            )
+            think_res: Any = None
+            think_fn = getattr(mb_mod, "run_think", None)
+            if bool(unlock_scope) and callable(think_fn):
+                think_res = _call_mb_flexible(
+                    think_fn,
+                    session_id=target_id,
+                    thought=f"[Human Scope Unlock] {content}",
+                    unlock_scope=True,
+                    by_human=True,
+                    db_path=db_path,
+                )
+            out_doc: Dict[str, Any] = {"ok": True, "target_id": target_id, "unlock_scope": bool(unlock_scope)}
+            if isinstance(bb_res, Mapping):
+                out_doc["blackboard"] = dict(bb_res)
+            if isinstance(think_res, Mapping):
+                out_doc["think"] = dict(think_res)
+            return out_doc
+
+    now_ts = round(time.time(), 3)
+    entry = {
+        "id": f"human-{int(now_ts * 1000)}",
+        "from_id": "human",
+        "session_id": "human",
+        "to_ids": [target_id],
+        "target_id": target_id,
+        "kind": "human_annotation",
+        "content": content,
+        "unlock_scope": bool(unlock_scope),
+        "created_at": now_ts,
+    }
+    if fallback_store is not None:
+        scope_key = _resolve_mindboard_scope_key(policy, mb_pol)
+        slot = fallback_store.setdefault(scope_key, {"sessions": [], "messages": []})
+        slot["messages"] = [entry, *slot.get("messages", [])][:50]
+        existing_sessions = list(slot.get("sessions") or [])
+        matched = False
+        for s in existing_sessions:
+            if str(s.get("session_id") or "") == target_id:
+                matched = True
+                s["updated_at"] = now_ts
+                if unlock_scope:
+                    s["scope_unlocked"] = True
+                    s["scope_locked"] = False
+                break
+        if not matched:
+            existing_sessions.insert(
+                0,
+                {
+                    "session_id": target_id,
+                    "title": "",
+                    "initial_scope": "",
+                    "current_scope": "",
+                    "status": "active",
+                    "open_questions_count": 0,
+                    "scope_unlocked": bool(unlock_scope),
+                    "updated_at": now_ts,
+                },
+            )
+        slot["sessions"] = existing_sessions[:30]
+    return entry
 
 
 def _detect_python_candidates(policy: LiveRuntimePolicy) -> List[Dict[str, str]]:
@@ -2375,6 +2826,7 @@ def _compute_studio_state_revision(
         "redact_project_secrets": bool(getattr(policy, "redact_project_secrets", False)),
         "project_rules_mode": str(getattr(policy, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE) or DEFAULT_PROJECT_RULES_MODE),
         "auto_inject_project_rules": bool(getattr(policy, "auto_inject_project_rules", False)),
+        "mindboard_policy": _get_effective_mindboard_policy(policy),
         "allow_loopback_dev": bool(getattr(policy, "allow_loopback_dev", True)),
         "protect_dotenv_files": bool(getattr(policy, "protect_dotenv_files", False)),
         "protect_host_credentials": bool(getattr(policy, "protect_host_credentials", True)),
@@ -3357,6 +3809,7 @@ def _build_studio_state_payload(
                 proj_rules_state["project_rules_mode"] = project_rules_mode_val
                 proj_rules_state["auto_inject_project_rules"] = auto_inject_rules_val
             break
+    mindboard_policy_val = _get_effective_mindboard_policy(policy, extra_cfg=extra_cfg)
     allow_loopback_val = bool(getattr(policy, "allow_loopback_dev", True))
     protect_dotenv_val = bool(getattr(policy, "protect_dotenv_files", False))
     protect_cred_val = bool(getattr(policy, "protect_host_credentials", True))
@@ -3489,6 +3942,7 @@ def _build_studio_state_payload(
         "project_rules_mode": project_rules_mode_val,
         "auto_inject_project_rules": auto_inject_rules_val,
         "project_rules_state": proj_rules_state,
+        "mindboard_policy": mindboard_policy_val,
         "web_compat_mode": web_compat_mode,
         "last_update_status": last_upd_status,
         "allow_loopback_dev": allow_loopback_val,
@@ -3626,6 +4080,7 @@ def _build_studio_state_payload(
             "redact_project_secrets": redact_proj_secrets_val,
             "project_rules_mode": project_rules_mode_val,
             "auto_inject_project_rules": auto_inject_rules_val,
+            "mindboard_policy": mindboard_policy_val,
             "allow_loopback_dev": allow_loopback_val,
             "protect_dotenv_files": protect_dotenv_val,
             "protect_host_credentials": protect_cred_val,
@@ -5073,6 +5528,13 @@ def mount_standalone_status_ui(
                 messages.append(
                     f"重启后全盘开发（L4）自动回落工作区开发（L3）已{'开启' if want_reset_l4 else '关闭'}"
                 )
+
+            if "mindboard_policy" in data and data.get("mindboard_policy") is not None:
+                raw_mb_in = data.get("mindboard_policy")
+                if not isinstance(raw_mb_in, Mapping):
+                    raise ValueError("mindboard_policy 必须是 JSON 对象。")
+                saved_mb = _save_mindboard_policy(policy, raw_mb_in)
+                messages.append(_format_mindboard_policy_toast(raw_mb_in, saved_mb))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -5119,6 +5581,176 @@ def mount_standalone_status_ui(
         snap["reset_result"] = reset_res
         snap["message"] = "已清空项目规范已读游标与缓存。"
         return _json_with_optional_cookie(snap, request, minted)
+
+    _mb_fallback_store: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+
+    async def studio_mindboard_policy_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        if data is None:
+            return JSONResponse({"ok": False, "error": "请求格式无效。"}, status_code=400, headers={"Cache-Control": "no-store"})
+        err_resp, minted = _check_studio_auth(request, data)
+        if err_resp is not None:
+            return err_resp
+
+        if "mindboard_policy" in data and data.get("mindboard_policy") is not None:
+            raw_patch = data.get("mindboard_policy")
+            if not isinstance(raw_patch, Mapping):
+                return JSONResponse(
+                    {"ok": False, "error": "mindboard_policy 必须是 JSON 对象。"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            patch_doc = dict(raw_patch)
+        else:
+            auth_meta_keys = {"csrf", "csrf_token", "owner_password", "password"}
+            extra_unknown = [
+                str(k)
+                for k in data.keys()
+                if str(k) not in DEFAULT_MINDBOARD_POLICY and str(k) not in auth_meta_keys
+            ]
+            if extra_unknown:
+                return JSONResponse(
+                    {"ok": False, "error": f"未知的思考工作台策略字段：{', '.join(extra_unknown)}"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            patch_doc = {str(k): v for k, v in data.items() if str(k) in DEFAULT_MINDBOARD_POLICY}
+
+        if not patch_doc:
+            return JSONResponse(
+                {"ok": False, "error": "未提供有效的思考工作台策略字段。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        try:
+            saved_mb = _save_mindboard_policy(policy, patch_doc)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        snap = _state_snapshot(request)
+        snap["mindboard_policy"] = saved_mb
+        snap["message"] = _format_mindboard_policy_toast(patch_doc, saved_mb)
+        return _json_with_optional_cookie(snap, request, minted)
+
+    async def studio_mindboard_overview_ep(request: Request) -> Response:
+        err_resp, minted = _check_studio_auth(
+            request,
+            {
+                "csrf": request.headers.get("x-studio-csrf")
+                or request.headers.get("x-localpc-csrf")
+                or request.query_params.get("csrf")
+                or "",
+            },
+        )
+        if err_resp is not None:
+            return err_resp
+
+        policy.refresh()
+        extra_cfg = _read_saved_extra_cfg(policy)
+        mb_pol = _get_effective_mindboard_policy(policy, extra_cfg=extra_cfg)
+        try:
+            max_s = int(request.query_params.get("max_sessions") or 30)
+        except (TypeError, ValueError):
+            max_s = 30
+        try:
+            max_m = int(request.query_params.get("max_messages") or 30)
+        except (TypeError, ValueError):
+            max_m = 30
+
+        overview_doc = _collect_mindboard_overview(
+            policy,
+            mb_pol,
+            fallback_store=_mb_fallback_store,
+            max_sessions=max_s,
+            max_messages=max_m,
+        )
+        return _json_with_optional_cookie(overview_doc, request, minted)
+
+    async def studio_mindboard_annotate_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        if data is None:
+            return JSONResponse({"ok": False, "error": "请求格式无效。"}, status_code=400, headers={"Cache-Control": "no-store"})
+        err_resp, minted = _check_studio_auth(request, data)
+        if err_resp is not None:
+            return err_resp
+
+        target_id = str(data.get("target_id") or data.get("session_id") or "").strip()
+        content = str(data.get("content") or data.get("message") or data.get("note") or "").strip()
+        unlock_scope = parse_bool_flag(data.get("unlock_scope"), default=False)
+
+        if not target_id:
+            return JSONResponse(
+                {"ok": False, "error": "请填写或选择目标会话 ID（session_id）。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        if len(target_id) > 128:
+            return JSONResponse(
+                {"ok": False, "error": "目标会话 ID 长度不能超过 128 个字符。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not content:
+            return JSONResponse(
+                {"ok": False, "error": "批注内容不能为空。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        if len(content) > 8000:
+            return JSONResponse(
+                {"ok": False, "error": "批注内容长度不能超过 8000 个字符。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        policy.refresh()
+        extra_cfg = _read_saved_extra_cfg(policy)
+        mb_pol = _get_effective_mindboard_policy(policy, extra_cfg=extra_cfg)
+        try:
+            ann_res = _post_mindboard_human_annotation(
+                policy,
+                mb_pol,
+                target_id=target_id,
+                content=content,
+                unlock_scope=unlock_scope,
+                fallback_store=_mb_fallback_store,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        overview_doc = _collect_mindboard_overview(
+            policy,
+            mb_pol,
+            fallback_store=_mb_fallback_store,
+            max_sessions=30,
+            max_messages=30,
+        )
+        msg = (
+            f"已向会话「{target_id}」发送人工批注（同时解锁责任域）。"
+            if unlock_scope
+            else f"已向会话「{target_id}」发送人工批注。"
+        )
+        return _json_with_optional_cookie(
+            {
+                "ok": True,
+                "target_id": target_id,
+                "unlock_scope": unlock_scope,
+                "annotation": ann_res,
+                "overview": overview_doc,
+                "message": msg,
+            },
+            request,
+            minted,
+        )
 
     def _execute_studio_service_control(
         act: str,
@@ -6611,6 +7243,7 @@ def mount_standalone_status_ui(
                 "safety_mode_label": SAFETY_MODE_LABELS_ZH.get(policy.tier_key, "工作区内顺畅开发"),
                 "restrict_to_workspace": bool(policy.restrict_to_workspace),
                 "enable_sandbox_hook": bool(getattr(policy, "enable_sandbox_hook", False)),
+                "mindboard_policy": _get_effective_mindboard_policy(policy, extra_cfg=extra_cfg),
                 "gateways": gw_view["gateways"],
                 "selected_gateway": gw_view["selected_gateway"],
                 "user_selected_gateway": gw_view["user_selected_gateway"],
@@ -8388,6 +9021,9 @@ def mount_standalone_status_ui(
         Route("/api/studio/tools-safety", endpoint=studio_tools_safety_ep, methods=["POST"]),
         Route("/api/studio/tools_safety", endpoint=studio_tools_safety_ep, methods=["POST"]),
         Route("/api/studio/project_rules/reset", endpoint=studio_project_rules_reset_ep, methods=["POST"]),
+        Route("/api/studio/mindboard/policy", endpoint=studio_mindboard_policy_ep, methods=["POST"]),
+        Route("/api/studio/mindboard/overview", endpoint=studio_mindboard_overview_ep, methods=["GET"]),
+        Route("/api/studio/mindboard/annotate", endpoint=studio_mindboard_annotate_ep, methods=["POST"]),
         Route("/api/studio/connection", endpoint=studio_connection_ep, methods=["POST"]),
         Route("/api/studio/connectivity-check", endpoint=studio_connectivity_check_ep, methods=["POST"]),
         Route("/api/studio/tasks", endpoint=studio_tasks_ep, methods=["GET", "POST"]),

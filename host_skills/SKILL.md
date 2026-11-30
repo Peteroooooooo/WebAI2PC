@@ -36,7 +36,7 @@ description: WebAI2PC (Cosmos MCP) 连接器宿主操作守则，适用于网页
 - **代码、文本与二进制分片写入**：修改前先用 `pc_read_file` 核实原文，局部修改优先用 `pc_edit_file(path="...", old_text="...", new_text="...")`（多处修改可传 `edits=[...]`），新建或覆盖文件用 `pc_write_file`（二进制文件须传 `encoding="base64"`，超单次请求上限的大体积高清图、音视频或 PDF 传 `mode="append_base64"` 分片追加并在最后一片传 `expected_sha256` 校验整文件哈希），按作用域重命名符号可用 `pc_code_intel(action="rename_symbol")`。
 - **`.docx` 与 `.xlsx` 直接安全修订**：`pc_edit_file` 支持直接替换 `.docx` 跨样式节点的段落与表格文字（保留原有文字样式），并支持对 `.xlsx` 按 `Sheet!A1` 单元格坐标更新数值或公式。若目标文件正被 Word 或 Excel 打开占用（返回 `ERR_OFFICE_FILE_LOCKED`），请提示用户先保存关闭文档再重试，不要强行覆盖。所有写操作前均自动保存快照，可通过 `pc_manage_files(action="undo", path="...")` 原样撤回。
 - **禁物理直删文件**：清理文件或目录统一调用 `pc_manage_files(action="trash", path="...", reason="...")` 移入可恢复回收箱（恢复使用 `action="restore"`），禁止在终端或 Python 中运行 `rm -rf`、`del`、`Remove-Item`、`os.remove`、`shutil.rmtree` 等物理直删命令。
-- **跨会话记忆与技能维护**：使用 `pc_workspace_memory(action="read"|"post"|"search")` 在外部 SQLite 库中存取交接笔记；使用 `pc_skill_manage` 管理受控目录内的 `SKILL.md` 技能。
+- **慢思考工作台、跨会话黑板与记忆技能维护**：复杂改码或跨模块排查时调用 `pc_think(session_id="new", scope="...", open_questions=[...], slots={...})` 原位维护会话职责边界、核查假设与待验证问题（默认 `solo` 模式暴露 `pc_think`；开启 `collab` 协作模式后额外暴露 `pc_blackboard(action="inspect_board"|"inspect_session"|"post_board")`，各工具传入 `session_id` 即可随返回侧带自动收取未读消息，`off` 模式隐藏两者）；同时兼容旧调用 `pc_workspace_memory(action="read"|"post"|"search")` 存取交接笔记，使用 `pc_skill_manage` 管理受控目录内的 `SKILL.md` 技能。
 
 ### （4）无窗口执行与耗时任务自动转后台（执行工具）
 - **终端命令与多行 Python**：短命令调用 `pc_run_command(command="...", cwd="...")`；多行验证或数据处理脚本优先调用 `pc_run_python(code="...", cwd="...")` 通过标准输入执行。所有子进程均在后台无窗口运行，不抢占用户前台窗口焦点。

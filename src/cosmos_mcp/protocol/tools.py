@@ -48,7 +48,13 @@ from cosmos_mcp.core.fs_io import encode_with_detected_encoding
 from cosmos_mcp.core.guard import WorkspaceGuard, _READONLY_CALL_CTX, normalize_tier
 from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.proc import ProcessManager
-from cosmos_mcp.protocol.ergonomics import SessionSidebandTracker
+from cosmos_mcp.protocol.ergonomics import (
+    DEFAULT_PUBLIC_MINDBOARD_POLICY,
+    SessionSidebandTracker,
+    load_mindboard_module,
+    normalize_mindboard_policy_dict,
+    resolve_effective_mindboard_policy,
+)
 
 CORE_TOOLSET_PROFILES: Dict[str, Tuple[str, ...]] = {
     "standard": DEFAULT_CORE_TOOLS,
@@ -145,8 +151,19 @@ def filter_core_tools_by_profile(specs: Sequence[ToolSpec], profile: str) -> Lis
         return list(specs)
     by_name = {sp.base_name: sp for sp in specs}
     ordered_names = CORE_TOOLSET_PROFILES[norm]
-    selected = [by_name[nm] for nm in ordered_names if nm in by_name]
-    core_known = set(DEFAULT_CORE_TOOLS)
+    selected: List[ToolSpec] = []
+    for nm in ordered_names:
+        if nm in by_name and by_name[nm] not in selected:
+            selected.append(by_name[nm])
+        elif nm == "workspace_memory":
+            for mb_nm in ("think", "blackboard"):
+                if mb_nm in by_name and by_name[mb_nm] not in selected:
+                    selected.append(by_name[mb_nm])
+    if norm in ("standard", "full", "symbol"):
+        for mb_nm in ("think", "blackboard"):
+            if mb_nm in by_name and by_name[mb_nm] not in selected:
+                selected.append(by_name[mb_nm])
+    core_known = set(DEFAULT_CORE_TOOLS) | {"think", "blackboard", "workspace_memory"}
     for sp in specs:
         if sp.base_name not in core_known and sp not in selected:
             selected.append(sp)
@@ -513,9 +530,11 @@ def build_core_tools(
     def _effective_policy() -> Dict[str, Any]:
         env_rm_pol = resolve_env_project_rules_mode()
         eff_rm_pol = env_rm_pol or DEFAULT_PROJECT_RULES_MODE
+        eff_tier_code = normalize_tier(g.tier)
         base_pol: Dict[str, Any] = {
             "prefix": g.tool_prefix,
-            "tier": normalize_tier(g.tier),
+            "tier": eff_tier_code,
+            "allow_edit": eff_tier_code != "L1",
             "workspace": str(g.workspace_roots[0]) if g.workspace_roots else str(Path.cwd().resolve()),
             "workspace_roots": [str(p) for p in g.workspace_roots] if g.workspace_roots else [str(Path.cwd().resolve())],
             "state_root": str(g.effective_state_root()),
@@ -523,11 +542,16 @@ def build_core_tools(
             "exposed_tools": CORE_TOOLSET_PROFILES.get(norm_prof, DEFAULT_CORE_TOOLS),
             "project_rules_mode": eff_rm_pol,
             "auto_inject_project_rules": eff_rm_pol == "auto",
+            "mindboard_policy": dict(DEFAULT_PUBLIC_MINDBOARD_POLICY),
         }
         if policy is not None:
             try:
                 base_pol["prefix"] = str(getattr(policy, "eff_prefix", "") or base_pol["prefix"])
                 base_pol["tier"] = str(getattr(policy, "tier_key", "") or base_pol["tier"])
+                if hasattr(policy, "allow_edit"):
+                    base_pol["allow_edit"] = bool(getattr(policy, "allow_edit"))
+                else:
+                    base_pol["allow_edit"] = normalize_tier(str(base_pol["tier"])) != "L1"
                 base_pol["workspace"] = str(getattr(policy, "workspace", "") or base_pol["workspace"])
                 ws_r_obj = getattr(policy, "workspace_roots", None)
                 if ws_r_obj:
@@ -540,6 +564,7 @@ def build_core_tools(
                     base_pol["python_path"] = str(py_p)
                 if hasattr(policy, "scan_host_global_skills"):
                     base_pol["scan_host_global_skills"] = bool(getattr(policy, "scan_host_global_skills", False))
+                base_pol["mindboard_policy"] = resolve_effective_mindboard_policy(policy)
                 if env_rm_pol is None:
                     if hasattr(policy, "project_rules_mode"):
                         pol_rm = normalize_project_rules_mode(getattr(policy, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE))
@@ -551,11 +576,15 @@ def build_core_tools(
                     base_pol["auto_inject_project_rules"] = pol_rm == "auto"
             except Exception:
                 pass
+        else:
+            base_pol["mindboard_policy"] = resolve_effective_mindboard_policy(None)
         if policy_getter is not None:
             try:
                 dyn = policy_getter() or {}
                 if isinstance(dyn, dict):
                     base_pol.update(dyn)
+                    if "mindboard_policy" in dyn and isinstance(dyn["mindboard_policy"], dict):
+                        base_pol["mindboard_policy"] = normalize_mindboard_policy_dict(dyn["mindboard_policy"])
                     if "project_rules_mode" in dyn and dyn["project_rules_mode"] is not None:
                         norm_d = normalize_project_rules_mode(dyn["project_rules_mode"])
                         base_pol["project_rules_mode"] = norm_d
@@ -1293,36 +1322,166 @@ def build_core_tools(
                 res = {**res, "results": sliced_r, "offset": eff_off}
         return res
 
-    async def _h_workspace_memory(
-        action: str = "read",
-        topic: str = "",
-        content: str = "",
-        query: str = "",
-        author: str = "",
-        limit: int = 10,
-        kind: str = "",
+    async def _h_think(
+        session_id: str = "new",
+        title: Optional[str] = None,
+        scope: Optional[str] = None,
+        scope_reason: str = "",
+        status: Optional[str] = None,
+        session_status: Optional[str] = None,
+        retention: Optional[str] = None,
+        thought: Optional[str] = None,
+        associations: Optional[str] = None,
+        assumptions: Optional[str] = None,
+        open_questions: Optional[List[str]] = None,
+        reader_prediction: Optional[str] = None,
+        skeleton: Optional[str] = None,
+        slots: Optional[Dict[str, Any]] = None,
+        extra_slots: Optional[Dict[str, Any]] = None,
+        refs: Optional[List[str]] = None,
+        expected_rev: Optional[int] = None,
+        return_full_state: bool = False,
         caller: str = "",
+    ) -> Dict[str, Any]:
+        mb_mod = load_mindboard_module()
+        if mb_mod is None or not callable(getattr(mb_mod, "run_think", None)):
+            return {
+                "ok": False,
+                "error_code": "ERR_MINDBOARD_UNAVAILABLE",
+                "error": "cosmos_mcp.core.mindboard is not available.",
+            }
+        pol = _effective_policy()
+        mb_pol = pol.get("mindboard_policy") if isinstance(pol.get("mindboard_policy"), dict) else DEFAULT_PUBLIC_MINDBOARD_POLICY
+        eff_sid = session_id if (session_id and str(session_id).strip() != "") else (caller or "new")
+        ws_root = pol.get("workspace") or (str(g.workspace_roots[0]) if g.workspace_roots else None)
+        st_root = pol.get("state_root") or str(g.effective_state_root())
+        think_kw: Dict[str, Any] = {
+            "session_id": eff_sid,
+            "title": title,
+            "scope": scope,
+            "scope_reason": scope_reason,
+            "status": status,
+            "session_status": session_status,
+            "retention": retention,
+            "thought": thought,
+            "associations": associations,
+            "assumptions": assumptions,
+            "open_questions": open_questions,
+            "reader_prediction": reader_prediction,
+            "skeleton": skeleton,
+            "slots": slots,
+            "extra_slots": extra_slots,
+            "refs": refs,
+            "expected_rev": expected_rev,
+            "return_full_state": return_full_state,
+            "state_root": st_root,
+            "workspace_root": ws_root,
+            "guard": g,
+            "isolation": str(mb_pol.get("isolation") or "per_workspace"),
+            "scope_guard": str(mb_pol.get("scope_guard") or "record_only"),
+            "max_piggyback_chars": int(mb_pol.get("max_piggyback_chars") or 4000),
+        }
+        return await asyncio.to_thread(
+            mb_mod.run_think,
+            **_filter_accepted_kwargs(mb_mod.run_think, think_kw),
+        )
+
+    async def _h_blackboard(
+        action: str = "inspect_board",
+        session_id: str = "",
+        target_id: str = "",
+        content: str = "",
+        to_ids: Any = None,
+        kind: str = "note",
+        refs: Optional[List[str]] = None,
+        reader_prediction: str = "",
+        reply_to_seq: Optional[int] = None,
+        status_filter: str = "",
+        ref_filter: str = "",
+        only_open_questions: bool = False,
+        include_scope_history: bool = True,
+        include_posts: bool = True,
+        turn_range: Any = None,
+        limit: int = 20,
+        topic: str = "",
+        author: str = "",
+        query: str = "",
+        caller: str = "",
+        _matched_tool_alias: str = "",
+        _readonly_endpoint: bool = False,
     ) -> Dict[str, Any]:
         pol = _effective_policy()
         cur_tier = normalize_tier(str(pol.get("tier") or g.tier))
-        eff_act = (action or "read").strip().lower()
-        if cur_tier == "L1" and eff_act not in ("read", "search"):
-            return _readonly_tier_block("workspace_memory", eff_act, cur_tier, ("read", "search"))
-        eff_author = (author or caller or "agent").strip()
-        ws_r = pol.get("workspace") or (str(g.workspace_roots[0]) if g.workspace_roots else None)
+        allow_write = bool(pol.get("allow_edit", cur_tier != "L1")) and cur_tier != "L1"
+        eff_ro_ep = bool(_readonly_endpoint or status_ro_var.get())
+        ws_root = pol.get("workspace") or (str(g.workspace_roots[0]) if g.workspace_roots else None)
+        st_root = pol.get("state_root") or str(g.effective_state_root())
+        eff_act = (action or "").strip().lower()
+        if _matched_tool_alias in ("workspace_memory", "memory", "shared_memory", "handoff_memory") and (
+            not eff_act or eff_act == "inspect_board"
+        ):
+            eff_act = "read"
+        if eff_act in ("read", "post", "search"):
+            if (not allow_write or eff_ro_ep) and eff_act not in ("read", "search"):
+                return _readonly_tier_block("workspace_memory", eff_act, cur_tier, ("read", "search"))
+            eff_author = (author or session_id or caller or "agent").strip()
+            eff_limit = int(limit or 10) if _matched_tool_alias else int(limit or 20)
+            return await asyncio.to_thread(
+                workspace_memory.run_workspace_memory,
+                action=eff_act,
+                topic=topic,
+                content=content,
+                author=eff_author,
+                limit=eff_limit,
+                query=query,
+                workspace_root=ws_root,
+                allow_write=(allow_write and not eff_ro_ep),
+                tier=cur_tier,
+                kind=kind if kind != "note" else "",
+                guard=g,
+            )
+        mb_mod = load_mindboard_module()
+        if mb_mod is None or not callable(getattr(mb_mod, "run_blackboard", None)):
+            return {
+                "ok": False,
+                "error_code": "ERR_MINDBOARD_UNAVAILABLE",
+                "error": "cosmos_mcp.core.mindboard is not available.",
+            }
+        mb_pol = pol.get("mindboard_policy") if isinstance(pol.get("mindboard_policy"), dict) else DEFAULT_PUBLIC_MINDBOARD_POLICY
+        bb_kw: Dict[str, Any] = {
+            "action": eff_act or "inspect_board",
+            "session_id": session_id,
+            "target_id": target_id,
+            "content": content,
+            "to_ids": to_ids,
+            "kind": kind,
+            "refs": refs,
+            "reader_prediction": reader_prediction,
+            "reply_to_seq": reply_to_seq,
+            "status_filter": status_filter,
+            "ref_filter": ref_filter,
+            "only_open_questions": only_open_questions,
+            "include_scope_history": include_scope_history,
+            "include_posts": include_posts,
+            "turn_range": turn_range,
+            "limit": limit,
+            "topic": topic,
+            "author": author,
+            "query": query,
+            "caller": caller,
+            "state_root": st_root,
+            "workspace_root": ws_root,
+            "guard": g,
+            "isolation": str(mb_pol.get("isolation") or "per_workspace"),
+            "readonly_only": eff_ro_ep,
+            "readonly_allow_post": bool(mb_pol.get("readonly_allow_post", True)),
+            "tier": cur_tier,
+            "allow_write": allow_write,
+            "max_piggyback_chars": int(mb_pol.get("max_piggyback_chars") or 4000),
+        }
         return await asyncio.to_thread(
-            workspace_memory.run_workspace_memory,
-            action=eff_act,
-            topic=topic,
-            content=content,
-            author=eff_author,
-            limit=int(limit or 10),
-            query=query,
-            workspace_root=ws_r,
-            allow_write=(cur_tier != "L1"),
-            tier=cur_tier,
-            kind=kind,
-            guard=g,
+            mb_mod.run_blackboard,
+            **_filter_accepted_kwargs(mb_mod.run_blackboard, bb_kw),
         )
 
     _lazy_skill_cache: Dict[str, ToolSpec] = {}
@@ -1802,23 +1961,86 @@ def build_core_tools(
             idempotent=True,
         ),
         ToolSpec(
-            base_name="workspace_memory",
-            handler=_h_workspace_memory,
-            safety_band=SafetyBand.WORKSPACE_WRITE,
-            title="Shared Workspace Memory & Activity Ledger",
-            description="Read, post, or search cross-session workspace notes and edit activity breadcrumbs in externalized SQLite WAL storage.",
-            input_schema=_obj_schema({
-                "action": _prop("string", "read|post|search", enum=["read", "post", "search"], default="read"),
-                "topic": _prop("string", "Short note topic", default=""),
-                "content": _prop("string", "Note body when action='post'", default=""),
-                "query": _prop("string", "Search query when action='search'", default=""),
-                "author": _prop("string", "Optional author tag", default=""),
-                "limit": _prop("integer", "Max entries returned (1 to 100)", default=10),
-                "kind": _prop("string", "Optional entry kind filter (note|auto_activity|all)", default=""),
-            }),
+            base_name="think",
+            handler=_h_think,
+            safety_band=SafetyBand.READONLY,
+            title="Session Slow-Thinking & Scope Working Memory",
+            description=(
+                "In-place session working memory & scope anchor. Pass `session_id` ('new' to mint), "
+                "update only changed slots (`scope`, `associations`, `assumptions`, `open_questions`, `skeleton`, `slots`), "
+                "and isolate neutral `open_questions` before cross-module edits."
+            ),
+            input_schema=_obj_schema(
+                {
+                    "session_id": _prop("string", "Current session ID, or 'new' on first call to mint a short ID.", default="new"),
+                    "title": _prop("string", "Short session/task title shown on the blackboard radar."),
+                    "scope": _prop("string", "Current responsibility scope (initial call anchors `initial_scope`)."),
+                    "scope_reason": _prop("string", "Prompt quote or reason when updating `scope`.", default=""),
+                    "status": _prop("string", "Lifecycle status (e.g. exploring|designing|implementing|blocked|done)."),
+                    "session_status": _prop("string", "Alias of `status`."),
+                    "retention": _prop("string", "working|retained|ephemeral"),
+                    "thought": _prop("string", "Current step reasoning note (overwrites in-place)."),
+                    "associations": _prop("string", "Internal/external actors & causal dependency order."),
+                    "assumptions": _prop("string", "Explicit/implicit assumptions & narrow-word audit."),
+                    "open_questions": _prop("array", "Neutral standalone questions awaiting verification.", items={"type": "string"}),
+                    "reader_prediction": _prop("string", "Predicted reader context biases before handoff."),
+                    "skeleton": _prop("string", "Distilled non-obvious project facts & architecture skeleton."),
+                    "slots": _prop("object", "Custom key-value slots updated in-place."),
+                    "extra_slots": _prop("object", "Alias of `slots` for named custom blocks."),
+                    "refs": _prop("array", "Concrete file paths, symbols, or peer session IDs.", items={"type": "string"}),
+                    "expected_rev": _prop("integer", "Optional CAS revision integer to prevent concurrent overwrite."),
+                    "return_full_state": _prop("boolean", "Return full session state instead of compact rev/scope receipt.", default=False),
+                }
+            ),
+            idempotent=True,
+            open_world=False,
+            oauth_scope="server:read",
+        ),
+        ToolSpec(
+            base_name="blackboard",
+            handler=_h_blackboard,
+            safety_band=SafetyBand.READONLY,
+            title="Cross-Session Blackboard & Peer Scope Radar",
+            description=(
+                "Cross-session coordination board (`inspect_board|inspect_session|post_board`). "
+                "Check peer scopes via `inspect_board`, read a peer's distilled slots via `inspect_session`, "
+                "or post public/targeted `to_ids` notes via `post_board` (pass `session_id`)."
+            ),
+            input_schema=_obj_schema(
+                {
+                    "action": _prop(
+                        "string",
+                        "inspect_board|inspect_session|post_board (legacy: read|post|search)",
+                        enum=["inspect_board", "inspect_session", "post_board", "read", "post", "search"],
+                        default="inspect_board",
+                    ),
+                    "session_id": _prop("string", "Caller/sender session ID.", default=""),
+                    "target_id": _prop("string", "Target session ID for `inspect_session`.", default=""),
+                    "content": _prop("string", "Message body for `post_board`.", default=""),
+                    "to_ids": _prop("array", "Optional target `session_id` list for direct delivery (omit/empty for public board).", items={"type": "string"}),
+                    "kind": _prop("string", "Message kind (e.g. finding|question|challenge|handoff|reply).", default="note"),
+                    "refs": _prop("array", "Referenced file paths, line numbers, or symbols.", items={"type": "string"}),
+                    "reader_prediction": _prop("string", "Context-bias hint for recipients.", default=""),
+                    "reply_to_seq": _prop("integer", "Optional message `seq` being replied to."),
+                    "status_filter": _prop("string", "Filter sessions by status in `inspect_board`.", default=""),
+                    "ref_filter": _prop("string", "Filter sessions/posts touching a file/module substring.", default=""),
+                    "only_open_questions": _prop("boolean", "Only list sessions with unresolved `open_questions`.", default=False),
+                    "include_scope_history": _prop("boolean", "Include `scope_history` in `inspect_session`.", default=True),
+                    "include_posts": _prop("boolean", "Include session posts in `inspect_session`.", default=True),
+                    "turn_range": _prop("string", "Optional turn range (e.g. '1-5') on cluster hosts with ledger reader."),
+                    "limit": _prop("integer", "Max items returned (1 to 100).", default=20),
+                    "topic": _prop("string", "Legacy workspace_memory topic.", default=""),
+                    "author": _prop("string", "Legacy workspace_memory author.", default=""),
+                    "query": _prop("string", "Legacy workspace_memory search keyword.", default=""),
+                }
+            ),
+            aliases=("workspace_memory", "memory", "shared_memory", "handoff_memory"),
             param_aliases={"note": "content", "text": "content", "message": "content"},
             action_param="action",
-            action_enum=("read", "post", "search"),
+            action_enum=("inspect_board", "inspect_session", "post_board"),
+            idempotent=False,
+            open_world=False,
+            oauth_scope="server:read",
         ),
         *skill_specs,
     ]

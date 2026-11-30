@@ -4,9 +4,12 @@
 
 ## [1.2.2] - 2026-11-30
 
-围绕原生多模态处理与双宿主线协议适配、`project_rules_mode` 三态项目规范（默认 `hint`）与无状态 `ctx_rev` 跨窗口去重、网页版 ChatGPT `Work` 模式 `403` 自动降级私有 `ChatGPT Sites` 与可撤销 `cmcp_*` 个人访问令牌、凭据加密箱与自动更新 `SHA-256` / `Ed25519` 验签、`Check Connectivity` 五层端到端自检以及 Windows 编译/沙箱与审计边界加固完成升级收口。
+围绕 `think + blackboard` 慢思考工作台与六维跨会话协同策略、原生多模态处理与双宿主线协议适配、`project_rules_mode` 三态项目规范（默认 `hint`）与无状态 `ctx_rev` 跨窗口去重、网页版 ChatGPT `Work` 模式 `403` 自动降级私有 `ChatGPT Sites`、连接配对单一真源与 `/consent` 双端防死胡同、合盖唤醒与慢网隧道自愈以及 `U+200C`/UTF-8/沙箱安全加固完成升级收口。
 
 ### 新增与升级功能（Added & Changed）
+- **`think + blackboard` 慢思考工作台、六维可配策略与 Studio 三档预设 / 活跃会话雷达**：
+  - 新增纯标准库 `core/mindboard.py`（SQLite WAL 落盘、责任域历史锚定与 `expected_rev` 乐观并发控制）及六维可热更新 `mindboard_policy`（`mode`、`isolation`、`session_id_policy`、`instructions_mode`、`piggyback_mode`、`scope_guard` 及 `max_piggyback_chars`、`readonly_allow_post`）：默认 `solo` 模式保持精确 16 项核心工具（暴露 `think`，`workspace_memory` 保持 100% 兼容别名可调），切换 `collab` 模式动态暴露 `think + blackboard` 共 17 项工具并自动推送 `notifications/tools/list_changed`，`off` 模式纯净隐藏相关工具与 `session_id` 参数；支持文本与多模态响应首块自动捎带未读定向消息（`_incoming_messages`）与公开黑板提醒（`_blackboard_bell`）。
+  - `Cosmos Studio`「工具与扩展」面板新增「思考工作台与跨会话协同」卡片（含「关闭 / 单人慢思考 / 多会话协同」三档联动预设、高级六维策略折叠栏、近期活跃会话雷达及人工定向批注 / 一键解锁责任域操作，完整覆盖中英双语切换）。
 - **原生多模态处理内核与 Gemini / ChatGPT 双宿主协议自适应**：
   - 新增零顶层第三方导入的 `core/multimodal.py` 多模态处理内核：`read_file` 原生支持图片无损裁剪（`crop_box`）、GIF/WebP 动图关键帧分镜网格、SVG 源码与 PNG 光栅化双输出、PDF 按页切片与 `auto/image/pdf` 渲染、`.docx/.pptx/.xlsx` 内嵌媒体提取与公式/超宽列检查、`.ipynb` 按 `cell_index` 读取输出图像，以及 7 类音频与 4 类视频按秒切片与纯标准库双色声学波形/削波诊断图；`write_file` 新增 `mode="append_base64"` 分块二进制写入与 `expected_sha256` 落盘校验，并补齐二进制魔数识别与 GB18030 控制字符乱码拦截。
   - `protocol/transport.py` 与 `vps_hub` 按目标宿主自适应多模态线格式：对网页版 Gemini 自动封装 `<=700 KiB` `EmbeddedResource(blob)` 并附任务模式解码指引；对网页版 ChatGPT 保留标准 `ImageContent`（含声学波形图、视频分镜图与 PDF 渲染页）并主动剥离非图像二进制大块以防撑爆上下文，支持 `vps_hub` `/preview/{token}` 经 `/_cosmos_node` WebSocket 按哈希回源拉取预览流。
@@ -24,6 +27,10 @@
   - Studio 升级中英双语实时切换、3 组离线原生 WebGL2 本地实机案例以及「工具与扩展」可配置业务边界开关（`allow_loopback_dev`、`protect_dotenv_files`、`protect_host_credentials`、`block_destructive_commands`、`reset_l4_on_reboot` 等）；随包提供 `一键卸载_Cosmos_MCP.bat` 与 `uninstall_cosmos_mcp.sh` 全平台一键清理脚本。
 
 ### 修复与改进（Fixed & Improved）
+- **连接配对单一真源、`/consent` 双端防死胡同、合盖唤醒/慢网隧道自愈及 `U+200C`/多模态/UTF-8 协议加固**：
+  - 统一 `get_canonical_dynamic_pair_code` 6 位动态配对码派生/轮换单一真源，并在 `provision_vps_hub_oneclick` 部署包中以 `0600` 权限同步 `secrets/totp_secret.key` 与隐身路径 `/_cosmos_node` 路由；桌面端 `/consent` 默认展开 6 位动态配对码备选栏、移动端移除不可达的本机回环桥接按钮、无 Cookie 容器回跳 `/consent/complete` 时单次销毁凭证并优雅回退 `?bridge_fallback=1`，同时修复无头 Linux 环境下出站隧道网关误判远端主站模式的问题，并将 `studio.js` 浏览器跨域探测受限状态如实标为 `uncertain`（待确认）消除假绿灯。
+  - `SrvUsSshTunnelSupervisor` 为含空格路径补齐引号、解耦 DoH 阻塞门禁、新增 8 字节 `SSH-2.0-` 协议横幅探测自动切代理与慢网重连保护；守护进程连续 3 次公网探测失败自动重启僵尸隧道、工作进程排空延长至 `15s` 并支持多跳 `refresh_token` 宽限重放（`RT1 -> RT2 -> RT3`）与旧网关槽位别名无缝续期。
+  - `protocol/dispatcher.py` 对文件写入、多块编辑与脚本执行参数递归剥离宿主回显的 `U+200C` 零宽字符（确保落盘源码零污染），`transport.py` 与 `jsonrpc_lite.py` 对 ChatGPT / OpenAI 宿主剥离 Gemini 专属沙盒提示词，且 `/mcp` 与 `/mcp/readonly` 对非法 UTF-8 请求体统一返回 HTTP `400` 与标准 JSON-RPC `-32700` 解析错误。
 - **修复 `DOM-02` Windows AST/ADS 冒号误杀、放行 C++ 扩展 `-I` 编译并阻断跨子目录错替**：
   - 修复 `core/guard.py` 在 Windows 下扫描 `run_python` 代码 AST 字符串时将 `http://`、`v1.2.0:Makefile` 或盘符冒号误判为越界路径或 NTFS 交换数据流（ADS）的问题，放行编译器头文件参数 `-I<workspace>` / `/I<workspace>` 正常编译 C/C++ 原生扩展，并消除 `core/path_heal.py` 跨子目录同名文件的静默错替。
 - **受管子进程沙箱 `TMP` 会话隔离、审计 `target_path` 补齐与忙时配置写保护**：

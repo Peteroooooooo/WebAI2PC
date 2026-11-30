@@ -57,6 +57,20 @@ _REMOTE_HUB_REQ_VAR: contextvars.ContextVar[bool] = contextvars.ContextVar("_REM
 
 _REMOTE_HUB_MODES = frozenset({"vps_hub", "remote_hub", "server_hub", "headless"})
 _HEADLESS_LINUX_SERVER_MODES = frozenset({"reverse_proxy", "nginx", "caddy", "custom"})
+_LOCAL_OUTBOUND_TUNNEL_MODES = frozenset(
+    {
+        "workers_dev",
+        "cf_workers",
+        "cloudflare",
+        "trycloudflare",
+        "cloudflare_token",
+        "openssh",
+        "srv_us",
+        "public_gateway",
+        "local",
+        "vps",
+    }
+)
 
 _PROXY_EXACT_HEADERS = frozenset(
     {
@@ -295,6 +309,8 @@ def is_remote_hub_consent_mode(tunnel_mode: str = "", *, local_port: Optional[in
     )
     if eff_mode in _REMOTE_HUB_MODES:
         return True
+    if eff_mode in _LOCAL_OUTBOUND_TUNNEL_MODES:
+        return False
     if (
         sys.platform.startswith("linux")
         and not os.environ.get("DISPLAY", "").strip()

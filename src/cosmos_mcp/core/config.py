@@ -135,6 +135,147 @@ def resolve_env_project_rules_mode() -> Optional[str]:
     return None
 
 
+MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
+MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
+MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "strict")
+MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
+MINDBOARD_PIGGYBACK_MODES: Tuple[str, ...] = ("all_tools", "mindboard_only", "off")
+MINDBOARD_SCOPE_GUARDS: Tuple[str, ...] = ("record_only", "lock_initial")
+
+_MINDBOARD_MODE_ALIASES: Dict[str, str] = {
+    "off": "off",
+    "disabled": "off",
+    "disable": "off",
+    "none": "off",
+    "false": "off",
+    "0": "off",
+    "solo": "solo",
+    "think_only": "solo",
+    "think": "solo",
+    "collab": "collab",
+    "full": "collab",
+}
+
+DEFAULT_MINDBOARD_POLICY: Dict[str, Any] = {
+    "mode": "solo",
+    "isolation": "per_workspace",
+    "session_id_policy": "auto",
+    "instructions_mode": "on_demand",
+    "piggyback_mode": "all_tools",
+    "max_piggyback_chars": 4000,
+    "readonly_allow_post": True,
+    "scope_guard": "record_only",
+}
+
+
+def resolve_env_mindboard_mode(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Resolve optional process environment override for `mindboard_policy.mode` (`None` if unset)."""
+    eff_env = env if env is not None else os.environ
+    for k_dis in ("COSMOS_DISABLE_MINDBOARD", "LOCALPC_DISABLE_MINDBOARD"):
+        v_dis = (eff_env.get(k_dis) or "").strip()
+        if v_dis and parse_bool_flag(v_dis, default=False):
+            return "off"
+    for k_mode in ("COSMOS_MINDBOARD_MODE", "COSMOS_MCP_MINDBOARD_MODE", "LOCALPC_MINDBOARD_MODE"):
+        v_mode = (eff_env.get(k_mode) or "").strip().lower()
+        if v_mode and v_mode in _MINDBOARD_MODE_ALIASES:
+            return _MINDBOARD_MODE_ALIASES[v_mode]
+    return None
+
+
+def _normalize_mindboard_dict_fields(
+    raw_policy: Mapping[str, Any],
+    base_out: Mapping[str, Any],
+    *,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = dict(base_out)
+    if "mode" in raw_policy and raw_policy["mode"] is not None:
+        raw_m = raw_policy["mode"]
+        if isinstance(raw_m, bool):
+            if strict:
+                raise ValueError(f"Invalid mindboard_policy.mode=`{raw_m}` (expected {MINDBOARD_MODES}).")
+        else:
+            m_str = str(raw_m).strip().lower()
+            mapped_m = _MINDBOARD_MODE_ALIASES.get(m_str)
+            if mapped_m is not None:
+                out["mode"] = mapped_m
+            elif strict:
+                raise ValueError(f"Invalid mindboard_policy.mode=`{raw_m}` (expected {MINDBOARD_MODES}).")
+
+    enum_specs: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("isolation", MINDBOARD_ISOLATION_MODES),
+        ("session_id_policy", MINDBOARD_SESSION_ID_POLICIES),
+        ("instructions_mode", MINDBOARD_INSTRUCTIONS_MODES),
+        ("piggyback_mode", MINDBOARD_PIGGYBACK_MODES),
+        ("scope_guard", MINDBOARD_SCOPE_GUARDS),
+    )
+    for field_name, allowed_vals in enum_specs:
+        if field_name in raw_policy and raw_policy[field_name] is not None:
+            raw_v = raw_policy[field_name]
+            if isinstance(raw_v, bool):
+                if strict:
+                    raise ValueError(f"Invalid mindboard_policy.{field_name}=`{raw_v}` (expected {allowed_vals}).")
+                continue
+            v_str = str(raw_v).strip().lower()
+            if v_str in allowed_vals:
+                out[field_name] = v_str
+            elif strict:
+                raise ValueError(f"Invalid mindboard_policy.{field_name}=`{raw_v}` (expected {allowed_vals}).")
+
+    if "readonly_allow_post" in raw_policy and raw_policy["readonly_allow_post"] is not None:
+        out["readonly_allow_post"] = parse_bool_flag(raw_policy["readonly_allow_post"], default=True)
+
+    if "max_piggyback_chars" in raw_policy and raw_policy["max_piggyback_chars"] is not None:
+        raw_mpc = raw_policy["max_piggyback_chars"]
+        if isinstance(raw_mpc, bool):
+            if strict:
+                raise ValueError(f"Invalid mindboard_policy.max_piggyback_chars=`{raw_mpc}`.")
+        else:
+            try:
+                out["max_piggyback_chars"] = max(256, min(int(raw_mpc), 32000))
+            except (TypeError, ValueError):
+                if strict:
+                    raise ValueError(f"Invalid mindboard_policy.max_piggyback_chars=`{raw_mpc}`.")
+
+    return out
+
+
+def normalize_mindboard_policy(
+    raw_policy: Any = None,
+    *,
+    base: Optional[Mapping[str, Any]] = None,
+    strict: bool = False,
+    apply_env: bool = True,
+) -> Dict[str, Any]:
+    """Normalize orthogonal 6-dimensional `mindboard_policy` dictionary."""
+    out: Dict[str, Any] = dict(DEFAULT_MINDBOARD_POLICY)
+    if isinstance(base, Mapping):
+        out = _normalize_mindboard_dict_fields(base, out, strict=False)
+
+    if raw_policy is not None:
+        if isinstance(raw_policy, bool):
+            if strict:
+                raise ValueError("`mindboard_policy` must be a dict or mode string.")
+        elif isinstance(raw_policy, str):
+            s_mode = raw_policy.strip().lower()
+            mapped_mode = _MINDBOARD_MODE_ALIASES.get(s_mode)
+            if mapped_mode is not None:
+                out["mode"] = mapped_mode
+            elif strict:
+                raise ValueError(f"Unknown mindboard mode `{raw_policy}` (expected {MINDBOARD_MODES}).")
+        elif isinstance(raw_policy, Mapping):
+            out = _normalize_mindboard_dict_fields(raw_policy, out, strict=strict)
+        else:
+            if strict:
+                raise ValueError("`mindboard_policy` must be a dict or mode string.")
+
+    if apply_env:
+        env_mode = resolve_env_mindboard_mode()
+        if env_mode is not None:
+            out["mode"] = env_mode
+    return out
+
+
 def _has_existing_state_config(dir_path: Path) -> bool:
     try:
         return (
@@ -305,7 +446,7 @@ DEFAULT_CORE_TOOLS: Tuple[str, ...] = (
     "bg_command",
     "batch_probe",
     "web_research",
-    "workspace_memory",
+    "think",
     "skill_hub",
     "skill_manage",
 )
@@ -318,6 +459,7 @@ MIXED_TOOL_READONLY_ACTIONS: Dict[str, Tuple[str, ...]] = {
     "restore_trash": ("list",),
     "bg_command": ("status", "list", "check_update"),
     "workspace_memory": ("read", "search"),
+    "blackboard": ("inspect_board", "inspect_session", "post_board", "read", "search"),
     "skill_manage": ("list", "trash_list", "check", "scan_unmanaged"),
 }
 
@@ -328,6 +470,7 @@ MIXED_TOOL_DEFAULT_ACTIONS: Dict[str, str] = {
     "restore_trash": "list",
     "bg_command": "list",
     "workspace_memory": "read",
+    "blackboard": "inspect_board",
     "skill_manage": "list",
 }
 
@@ -2396,6 +2539,7 @@ def ensure_initialized(
     redact_project_secrets: Optional[bool] = None,
     project_rules_mode: Optional[str] = None,
     auto_inject_project_rules: Optional[bool] = None,
+    mindboard_policy: Optional[Any] = None,
     tray_enabled: Optional[bool] = None,
     reset_l4_on_reboot: Optional[bool] = None,
     tunnel_mode: Optional[str] = None,
@@ -2503,6 +2647,11 @@ def ensure_initialized(
     else:
         eff_project_rules_mode = DEFAULT_PROJECT_RULES_MODE
     eff_auto_inject_rules = eff_project_rules_mode == "auto"
+    eff_mindboard_policy_disk = normalize_mindboard_policy(
+        mindboard_policy if mindboard_policy is not None else saved_cfg.get("mindboard_policy"),
+        strict=(mindboard_policy is not None),
+        apply_env=False,
+    )
     eff_tray_enabled = (
         bool(tray_enabled)
         if tray_enabled is not None
@@ -2631,6 +2780,7 @@ def ensure_initialized(
             "enable_sandbox_hook": parse_bool_flag(saved_cfg.get("enable_sandbox_hook"), default=False),
             "project_rules_mode": eff_project_rules_mode,
             "auto_inject_project_rules": eff_auto_inject_rules,
+            "mindboard_policy": dict(eff_mindboard_policy_disk),
             "tray_enabled": eff_tray_enabled,
             "reset_l4_on_reboot": eff_reset_l4_on_reboot,
             "enabled_packs": list(eff_packs),
@@ -2786,6 +2936,7 @@ def ensure_initialized(
         "redact_project_secrets": eff_redact_project_secrets,
         "project_rules_mode": eff_project_rules_mode,
         "auto_inject_project_rules": eff_auto_inject_rules,
+        "mindboard_policy": normalize_mindboard_policy(eff_mindboard_policy_disk, apply_env=True),
         "tray_enabled": eff_tray_enabled,
         "reset_l4_on_reboot": eff_reset_l4_on_reboot,
         "tunnel_mode": eff_tunnel_mode,
@@ -2835,6 +2986,7 @@ class LiveRuntimePolicy:
         redact_project_secrets: Optional[bool] = None,
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
+        mindboard_policy: Optional[Any] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -3091,6 +3243,11 @@ class LiveRuntimePolicy:
             )
         else:
             self._project_rules_mode = DEFAULT_PROJECT_RULES_MODE
+        self._mindboard_policy: Dict[str, Any] = normalize_mindboard_policy(
+            mindboard_policy if mindboard_policy is not None else file_cfg.get("mindboard_policy"),
+            strict=(mindboard_policy is not None),
+            apply_env=False,
+        )
         self.allow_loopback_dev: bool = (
             bool(allow_loopback_dev)
             if allow_loopback_dev is not None
@@ -3227,6 +3384,34 @@ class LiveRuntimePolicy:
     @auto_inject_project_rules.setter
     def auto_inject_project_rules(self, flag: Any) -> None:
         self._project_rules_mode = "auto" if parse_bool_flag(flag, default=False) else "off"
+
+    @property
+    def mindboard_policy(self) -> Dict[str, Any]:
+        return self.get_mindboard_policy()
+
+    @mindboard_policy.setter
+    def mindboard_policy(self, value: Any) -> None:
+        with self._lock:
+            self._mindboard_policy = normalize_mindboard_policy(
+                value,
+                base=self._mindboard_policy,
+                strict=True,
+                apply_env=False,
+            )
+
+    def get_mindboard_policy(self) -> Dict[str, Any]:
+        """Return effective runtime `mindboard_policy` dict (incorporating non-persisted env overrides)."""
+        with self._lock:
+            return normalize_mindboard_policy(self._mindboard_policy, apply_env=True)
+
+    def update_mindboard_policy(self, patch: Any, *, persist: bool = True) -> Dict[str, Any]:
+        """Validate, apply (and optionally persist) a `mindboard_policy` patch, returning effective policy."""
+        with self._lock:
+            if persist:
+                self.persist_changes(mindboard_policy=patch)
+            else:
+                self.apply_direct(mindboard_policy=patch)
+            return self.get_mindboard_policy()
 
     @property
     def primary_workspace(self) -> Path:
@@ -3382,6 +3567,7 @@ class LiveRuntimePolicy:
                 "redact_project_secrets": self.redact_project_secrets,
                 "project_rules_mode": self.project_rules_mode,
                 "auto_inject_project_rules": self.auto_inject_project_rules,
+                "mindboard_policy": self.get_mindboard_policy(),
                 "allow_loopback_dev": self.allow_loopback_dev,
                 "protect_dotenv_files": self.protect_dotenv_files,
                 "protect_host_credentials": self.protect_host_credentials,
@@ -3413,6 +3599,15 @@ class LiveRuntimePolicy:
             if exposed_tools is not None:
                 doc["exposed_tools"] = list(exposed_tools)
             return doc
+
+    def to_dict(
+        self,
+        *,
+        tool_count: Optional[int] = None,
+        exposed_tools: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Alias for `to_status_dict` returning the full runtime policy snapshot dictionary."""
+        return self.to_status_dict(tool_count=tool_count, exposed_tools=exposed_tools)
 
     def add_policy_listener(self, fn: Callable[["LiveRuntimePolicy"], None]) -> None:
         with self._lock:
@@ -3840,6 +4035,7 @@ class LiveRuntimePolicy:
             "scan_host_global_skills": self.scan_host_global_skills,
             "redact_project_secrets": self.redact_project_secrets,
             "_project_rules_mode": self._project_rules_mode,
+            "_mindboard_policy": dict(self._mindboard_policy),
             "allow_loopback_dev": self.allow_loopback_dev,
             "protect_dotenv_files": self.protect_dotenv_files,
             "protect_host_credentials": self.protect_host_credentials,
@@ -3884,6 +4080,8 @@ class LiveRuntimePolicy:
         self.scan_host_global_skills = snap["scan_host_global_skills"]
         self.redact_project_secrets = snap["redact_project_secrets"]
         self._project_rules_mode = snap["_project_rules_mode"]
+        if "_mindboard_policy" in snap and isinstance(snap["_mindboard_policy"], Mapping):
+            self._mindboard_policy = dict(snap["_mindboard_policy"])
         self.allow_loopback_dev = snap["allow_loopback_dev"]
         self.protect_dotenv_files = snap["protect_dotenv_files"]
         self.protect_host_credentials = snap["protect_host_credentials"]
@@ -3979,6 +4177,7 @@ class LiveRuntimePolicy:
             "redact_project_secrets": self.redact_project_secrets,
             "project_rules_mode": self.project_rules_mode,
             "auto_inject_project_rules": self.auto_inject_project_rules,
+            "mindboard_policy": dict(self._mindboard_policy),
             "allow_loopback_dev": self.allow_loopback_dev,
             "protect_dotenv_files": self.protect_dotenv_files,
             "protect_host_credentials": self.protect_host_credentials,
@@ -4028,6 +4227,7 @@ class LiveRuntimePolicy:
         redact_project_secrets: Optional[bool] = None,
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
+        mindboard_policy: Optional[Any] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -4105,6 +4305,14 @@ class LiveRuntimePolicy:
             plan["project_rules_mode"] = normalize_project_rules_mode(project_rules_mode, strict=True)
         elif auto_inject_project_rules is not None:
             plan["project_rules_mode"] = "auto" if parse_bool_flag(auto_inject_project_rules, default=False) else "off"
+        if mindboard_policy is not None:
+            plan["mindboard_policy"] = normalize_mindboard_policy(
+                mindboard_policy,
+                base=self._mindboard_policy,
+                strict=True,
+                apply_env=False,
+            )
+            plan["_raw_mindboard_policy"] = mindboard_policy
         if allow_loopback_dev is not None:
             plan["allow_loopback_dev"] = parse_bool_flag(allow_loopback_dev, default=True)
         if protect_dotenv_files is not None:
@@ -4294,6 +4502,17 @@ class LiveRuntimePolicy:
                     self._project_rules_mode = (
                         "auto" if parse_bool_flag(merged_doc.get("auto_inject_project_rules"), default=False) else "off"
                     )
+            if (
+                "mindboard_policy" not in plan
+                and "mindboard_policy" in merged_doc
+                and merged_doc.get("mindboard_policy") is not None
+            ):
+                self._mindboard_policy = normalize_mindboard_policy(
+                    merged_doc.get("mindboard_policy"),
+                    base=self._mindboard_policy,
+                    strict=False,
+                    apply_env=False,
+                )
             if "allow_loopback_dev" in merged_doc and "allow_loopback_dev" not in plan:
                 self.allow_loopback_dev = parse_bool_flag(merged_doc.get("allow_loopback_dev"), default=True)
             if "protect_dotenv_files" in merged_doc and "protect_dotenv_files" not in plan:
@@ -4412,6 +4631,8 @@ class LiveRuntimePolicy:
             self.redact_project_secrets = plan["redact_project_secrets"]
         if "project_rules_mode" in plan:
             self._project_rules_mode = plan["project_rules_mode"]
+        if "mindboard_policy" in plan:
+            self._mindboard_policy = dict(plan["mindboard_policy"])
         if "allow_loopback_dev" in plan:
             self.allow_loopback_dev = plan["allow_loopback_dev"]
         if "protect_dotenv_files" in plan:
@@ -4514,6 +4735,7 @@ class LiveRuntimePolicy:
         redact_project_secrets: Optional[bool] = None,
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
+        mindboard_policy: Optional[Any] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -4554,6 +4776,7 @@ class LiveRuntimePolicy:
                 redact_project_secrets=redact_project_secrets,
                 project_rules_mode=project_rules_mode,
                 auto_inject_project_rules=auto_inject_project_rules,
+                mindboard_policy=mindboard_policy,
                 allow_loopback_dev=allow_loopback_dev,
                 protect_dotenv_files=protect_dotenv_files,
                 protect_host_credentials=protect_host_credentials,
@@ -4618,6 +4841,7 @@ class LiveRuntimePolicy:
         redact_project_secrets: Optional[bool] = None,
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
+        mindboard_policy: Optional[Any] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -4659,6 +4883,7 @@ class LiveRuntimePolicy:
                 redact_project_secrets=redact_project_secrets,
                 project_rules_mode=project_rules_mode,
                 auto_inject_project_rules=auto_inject_project_rules,
+                mindboard_policy=mindboard_policy,
                 allow_loopback_dev=allow_loopback_dev,
                 protect_dotenv_files=protect_dotenv_files,
                 protect_host_credentials=protect_host_credentials,
@@ -4705,6 +4930,7 @@ class LiveRuntimePolicy:
                     redact_project_secrets=redact_project_secrets,
                     project_rules_mode=project_rules_mode,
                     auto_inject_project_rules=auto_inject_project_rules,
+                    mindboard_policy=mindboard_policy,
                     allow_loopback_dev=allow_loopback_dev,
                     protect_dotenv_files=protect_dotenv_files,
                     protect_host_credentials=protect_host_credentials,
@@ -4833,6 +5059,25 @@ class LiveRuntimePolicy:
                 if "project_rules_mode" in plan:
                     merged_doc["project_rules_mode"] = plan["project_rules_mode"]
                     merged_doc["auto_inject_project_rules"] = plan["project_rules_mode"] == "auto"
+                if "mindboard_policy" in plan:
+                    disk_mb_base = (
+                        normalize_mindboard_policy(
+                            disk_doc.get("mindboard_policy"),
+                            base=self._mindboard_policy,
+                            strict=False,
+                            apply_env=False,
+                        )
+                        if (had_file and "mindboard_policy" in disk_doc and disk_doc.get("mindboard_policy") is not None)
+                        else self._mindboard_policy
+                    )
+                    eff_mb_disk = normalize_mindboard_policy(
+                        plan["_raw_mindboard_policy"],
+                        base=disk_mb_base,
+                        strict=True,
+                        apply_env=False,
+                    )
+                    plan["mindboard_policy"] = eff_mb_disk
+                    merged_doc["mindboard_policy"] = dict(eff_mb_disk)
                 if "allow_loopback_dev" in plan:
                     merged_doc["allow_loopback_dev"] = plan["allow_loopback_dev"]
                 if "protect_dotenv_files" in plan:
@@ -5024,6 +5269,15 @@ class LiveRuntimePolicy:
             if rules_mode_val is None and "auto_inject_project_rules" in merged and merged["auto_inject_project_rules"] is not None
             else None
         )
+        mb_policy_val = (
+            merged["mindboard_policy"]
+            if "mindboard_policy" in merged and merged["mindboard_policy"] is not None
+            else (
+                merged["mindboard_mode"]
+                if "mindboard_mode" in merged and merged["mindboard_mode"] is not None
+                else None
+            )
+        )
         allow_lb_val = (
             parse_bool_flag(merged["allow_loopback_dev"], default=True)
             if "allow_loopback_dev" in merged and merged["allow_loopback_dev"] is not None
@@ -5131,6 +5385,7 @@ class LiveRuntimePolicy:
             redact_project_secrets=redact_sec_val,
             project_rules_mode=rules_mode_val,
             auto_inject_project_rules=auto_inject_val,
+            mindboard_policy=mb_policy_val,
             allow_loopback_dev=allow_lb_val,
             protect_dotenv_files=prot_env_val,
             protect_host_credentials=prot_cred_val,
@@ -5240,6 +5495,13 @@ class LiveRuntimePolicy:
                         elif "auto_inject_project_rules" in raw_cfg and raw_cfg.get("auto_inject_project_rules") is not None:
                             self._project_rules_mode = (
                                 "auto" if parse_bool_flag(raw_cfg.get("auto_inject_project_rules"), default=False) else "off"
+                            )
+                        if "mindboard_policy" in raw_cfg and raw_cfg.get("mindboard_policy") is not None:
+                            self._mindboard_policy = normalize_mindboard_policy(
+                                raw_cfg.get("mindboard_policy"),
+                                base=self._mindboard_policy,
+                                strict=False,
+                                apply_env=False,
                             )
                         if "allow_loopback_dev" in raw_cfg:
                             self.allow_loopback_dev = parse_bool_flag(raw_cfg.get("allow_loopback_dev"), default=True)
@@ -5523,3 +5785,4 @@ def register_active_server_pid(
 
 
 RuntimePolicy = LiveRuntimePolicy
+ConfigPolicy = LiveRuntimePolicy

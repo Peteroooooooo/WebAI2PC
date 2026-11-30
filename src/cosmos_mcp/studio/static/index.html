@@ -1590,6 +1590,143 @@
                 </div>
               </div>
 
+              <div class="settings-group" id="mindboard-settings-group">
+                <div class="settings-group-title">思考工作台与跨会话协同</div>
+                <div class="settings-rows-list mindboard-card" id="mindboard-studio-card">
+                  <div class="setting-row setting-row-rules-mode" id="mindboard-preset-box">
+                    <div class="setting-row-text">
+                      <div class="setting-row-title">思考模式与跨窗口协同预设</div>
+                      <div class="setting-row-sub" id="mindboard-mode-desc">开启 think 原地认知槽位，自动兜底会话 ID，按工作目录隔离，单人零打扰</div>
+                    </div>
+                    <div class="rules-mode-seg" id="mindboard-mode-group" role="radiogroup" aria-label="思考工作台与跨会话协同">
+                      <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mindboard-mode="off">关闭（纯净模式）</button>
+                      <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mindboard-mode="solo">单人慢思考（默认）</button>
+                      <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mindboard-mode="collab">多会话协同</button>
+                    </div>
+                  </div>
+
+                  <details class="wb-fold-item mindboard-fold" id="mindboard-advanced-details">
+                    <summary class="wb-fold-summary mindboard-fold-summary">
+                      <span class="wb-fold-summary-left">
+                        <svg class="summary-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 4 10 8 6 12"></polyline></svg>
+                        <span>高级协同与 MCP 策略</span>
+                      </span>
+                      <span class="item-meta">点击展开六维策略</span>
+                    </summary>
+                    <div class="mindboard-fold-body">
+                      <div class="mb-policy-row">
+                        <div class="mb-policy-label">会话 ID 注入策略</div>
+                        <div class="rules-mode-seg mb-policy-seg" id="mindboard-session-id-policy-group" role="radiogroup" aria-label="会话 ID 注入策略">
+                          <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mb-field="session_id_policy" data-mb-val="auto">自动兜底</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="nudge">软引导建议 ID</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="strict">写操作强制要求显式 ID</button>
+                        </div>
+                      </div>
+
+                      <div class="mb-policy-row">
+                        <div class="mb-policy-label">黑板隔离范围</div>
+                        <div class="rules-mode-seg mb-policy-seg mb-policy-seg-2" id="mindboard-isolation-group" role="radiogroup" aria-label="黑板隔离范围">
+                          <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mb-field="isolation" data-mb-val="per_workspace">按工作目录隔离</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="isolation" data-mb-val="global">全机跨目录互通</button>
+                        </div>
+                      </div>
+
+                      <div class="mb-policy-row">
+                        <div class="mb-policy-label">慢思考引导强度</div>
+                        <div class="rules-mode-seg mb-policy-seg" id="mindboard-instructions-mode-group" role="radiogroup" aria-label="慢思考引导强度">
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="instructions_mode" data-mb-val="off">不注入总提示词</button>
+                          <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mb-field="instructions_mode" data-mb-val="on_demand">复杂跨模块按需触发</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="instructions_mode" data-mb-val="proactive">动刀前先思考</button>
+                        </div>
+                      </div>
+
+                      <div class="mb-policy-row">
+                        <div class="mb-policy-label">顺路收信范围</div>
+                        <div class="rules-mode-seg mb-policy-seg" id="mindboard-piggyback-mode-group" role="radiogroup" aria-label="顺路收信范围">
+                          <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mb-field="piggyback_mode" data-mb-val="all_tools">调用任意工具顺路收信</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="piggyback_mode" data-mb-val="mindboard_only">仅思考与黑板工具收信</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="piggyback_mode" data-mb-val="off">关闭自动捎带</button>
+                        </div>
+                      </div>
+
+                      <div class="mb-inline-num-row">
+                        <div class="setting-row-text">
+                          <div class="mb-policy-label">单次顺路收信字数上限</div>
+                          <div class="setting-row-sub">范围 256–32000 字符，防止单次捎带消息过长挤占上下文</div>
+                        </div>
+                        <div class="mb-num-controls">
+                          <input type="number" id="mindboard-max-piggyback-chars" class="flex-input mb-chars-input mb-tabular-num" min="256" max="32000" step="100" value="4000">
+                          <button type="button" class="btn btn-tonal btn-sm" id="save-mindboard-max-chars-btn">保存上限</button>
+                        </div>
+                      </div>
+
+                      <label class="mb-switch-row" id="mindboard-readonly-post-box">
+                        <div class="setting-row-text">
+                          <div class="mb-policy-label">允许只读连接器（/mcp/readonly）使用思考与黑板留言</div>
+                          <div class="setting-row-sub">开启后个人只读连接器也可记录思考轨迹与跨窗口留言（仍严禁修改工作区文件或执行命令）</div>
+                        </div>
+                        <input type="checkbox" class="apple-switch" id="chk-mindboard-readonly-post" checked>
+                      </label>
+
+                      <label class="mb-switch-row" id="mindboard-lock-scope-box">
+                        <div class="setting-row-text">
+                          <div class="mb-policy-label">锁定初始责任域（禁止子会话自行扩大范围）</div>
+                          <div class="setting-row-sub">开启后锁死会话首次声明的责任域范围，确需跨界时由人工批注一键解锁</div>
+                        </div>
+                        <input type="checkbox" class="apple-switch" id="chk-mindboard-lock-scope">
+                      </label>
+                    </div>
+                  </details>
+
+                  <details class="wb-fold-item mindboard-fold" id="mindboard-radar-details">
+                    <summary class="wb-fold-summary mindboard-fold-summary">
+                      <span class="wb-fold-summary-left">
+                        <svg class="summary-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 4 10 8 6 12"></polyline></svg>
+                        <span>活跃会话雷达与人工批注</span>
+                        <span class="wb-inline-metric mb-tabular-num" id="mindboard-radar-summary-count">0 个活跃会话</span>
+                      </span>
+                      <span class="item-meta">点击展开雷达与批注</span>
+                    </summary>
+                    <div class="mindboard-fold-body">
+                      <div class="mb-radar-toolbar">
+                        <span class="item-meta" id="mindboard-radar-meta">按当前隔离策略展示近期思考会话与公开黑板动态</span>
+                        <button type="button" class="btn btn-tonal btn-sm" id="mindboard-refresh-radar-btn">刷新会话雷达</button>
+                      </div>
+
+                      <div class="mb-radar-section">
+                        <div class="mb-section-head">
+                          <span class="mb-policy-label">近期活跃会话</span>
+                          <span class="tag tag-muted mb-tabular-num" id="mindboard-sessions-count">0</span>
+                        </div>
+                        <div class="mb-radar-list" id="mindboard-sessions-list">
+                          <div class="mb-empty-hint">暂无活跃思考会话（智能体调用思考或黑板工具后将在此实时显示）</div>
+                        </div>
+                      </div>
+
+                      <div class="mb-radar-section">
+                        <div class="mb-section-head">
+                          <span class="mb-policy-label">最近公开黑板消息</span>
+                          <span class="tag tag-muted mb-tabular-num" id="mindboard-messages-count">0</span>
+                        </div>
+                        <div class="mb-radar-list" id="mindboard-messages-list">
+                          <div class="mb-empty-hint">暂无公开黑板消息</div>
+                        </div>
+                      </div>
+
+                      <div class="mb-annotate-bar" id="mindboard-annotate-bar">
+                        <input type="text" id="mindboard-target-session-input" class="flex-input mb-target-input" placeholder="目标会话 ID（如 c_ab12 或点选上方会话）" maxlength="128">
+                        <input type="text" id="mindboard-annotate-content-input" class="flex-input mb-content-input" placeholder="输入人工批注（智能体下一步调用任意工具立即顺路收到）" maxlength="4000">
+                        <label class="mb-unlock-label" for="chk-mindboard-unlock-scope">
+                          <input type="checkbox" id="chk-mindboard-unlock-scope">
+                          <span>可选：同时解锁责任域</span>
+                        </label>
+                        <button type="button" class="btn btn-primary btn-sm" id="mindboard-send-annotate-btn">发送批注</button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+              </div>
+
               <div class="settings-group">
                 <div class="settings-group-title">安全确认与扩展包</div>
                 <div class="settings-rows-list">

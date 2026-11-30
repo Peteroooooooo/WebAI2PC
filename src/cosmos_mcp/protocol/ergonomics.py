@@ -16,16 +16,23 @@ from dataclasses import dataclass
 import codecs
 import fnmatch
 import hashlib
+import importlib
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from cosmos_mcp.core.config import (
+    DEFAULT_CORE_TOOLS,
     DEFAULT_PROJECT_RULES_MODE,
+    MIXED_TOOL_READONLY_ACTIONS,
+    is_mixed_tool_readonly_action,
     normalize_project_rules_mode,
     parse_bool_flag,
     resolve_env_project_rules_mode,
@@ -189,6 +196,232 @@ def _normalize_explicit_session_id(raw: Any) -> str:
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
         return ""
     return s
+
+
+DEFAULT_PUBLIC_MINDBOARD_POLICY: Dict[str, Any] = {
+    "mode": "solo",
+    "isolation": "per_workspace",
+    "session_id_policy": "auto",
+    "instructions_mode": "on_demand",
+    "piggyback_mode": "all_tools",
+    "max_piggyback_chars": 4000,
+    "readonly_allow_post": True,
+    "scope_guard": "record_only",
+}
+
+
+def load_mindboard_module() -> Optional[Any]:
+    """Dynamically resolve `cosmos_mcp.core.mindboard` (supporting both merged Seat A module and test fixtures)."""
+    mod = sys.modules.get("cosmos_mcp.core.mindboard")
+    if mod is not None:
+        return mod
+    try:
+        return importlib.import_module("cosmos_mcp.core.mindboard")
+    except ImportError:
+        return None
+
+
+def _read_cfg_mindboard_policy(policy_obj: Any) -> Optional[Dict[str, Any]]:
+    cfg_p = getattr(policy_obj, "cfg_path", None) if policy_obj is not None else None
+    if not cfg_p:
+        return None
+    try:
+        p = Path(cfg_p)
+        if p.is_file():
+            doc = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict) and isinstance(doc.get("mindboard_policy"), dict):
+                return dict(doc["mindboard_policy"])
+    except Exception:
+        pass
+    return None
+
+
+def is_mindboard_configured_or_available(
+    policy_obj: Any = None,
+    policy_dict: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when Mindboard (`think`/`blackboard`) runtime or policy is active/present."""
+    if "think" in DEFAULT_CORE_TOOLS or "blackboard" in DEFAULT_CORE_TOOLS:
+        return True
+    if load_mindboard_module() is not None:
+        return True
+    if policy_obj is not None:
+        if callable(getattr(policy_obj, "get_mindboard_policy", None)):
+            return True
+        if isinstance(getattr(policy_obj, "mindboard_policy", None), dict):
+            return True
+        if _read_cfg_mindboard_policy(policy_obj) is not None:
+            return True
+    if isinstance((policy_dict or {}).get("mindboard_policy"), dict):
+        return True
+    for env_k in (
+        "COSMOS_DISABLE_MINDBOARD",
+        "LOCALPC_DISABLE_MINDBOARD",
+        "COSMOS_MINDBOARD_MODE",
+        "LOCALPC_MINDBOARD_MODE",
+    ):
+        if (os.environ.get(env_k) or "").strip():
+            return True
+    return False
+
+
+def normalize_mindboard_policy_dict(raw: Any = None) -> Dict[str, Any]:
+    src = dict(raw) if isinstance(raw, dict) else ({"mode": str(raw)} if isinstance(raw, str) else {})
+    mode = str(src.get("mode", DEFAULT_PUBLIC_MINDBOARD_POLICY["mode"]) or "").strip().lower()
+    if mode == "think_only":
+        mode = "solo"
+    elif mode == "full":
+        mode = "collab"
+    if mode not in ("off", "solo", "collab"):
+        mode = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["mode"])
+    isolation = str(src.get("isolation", DEFAULT_PUBLIC_MINDBOARD_POLICY["isolation"]) or "").strip().lower()
+    if isolation not in ("per_workspace", "global"):
+        isolation = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["isolation"])
+    sid_pol = str(src.get("session_id_policy", DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"]) or "").strip().lower()
+    if sid_pol not in ("auto", "nudge", "strict"):
+        sid_pol = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"])
+    instr_mode = str(src.get("instructions_mode", DEFAULT_PUBLIC_MINDBOARD_POLICY["instructions_mode"]) or "").strip().lower()
+    if instr_mode not in ("off", "on_demand", "proactive"):
+        instr_mode = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["instructions_mode"])
+    pb_mode = str(src.get("piggyback_mode", DEFAULT_PUBLIC_MINDBOARD_POLICY["piggyback_mode"]) or "").strip().lower()
+    if pb_mode not in ("all_tools", "mindboard_only", "off"):
+        pb_mode = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["piggyback_mode"])
+    raw_max_pb = src.get("max_piggyback_chars", DEFAULT_PUBLIC_MINDBOARD_POLICY["max_piggyback_chars"])
+    try:
+        if isinstance(raw_max_pb, bool):
+            raise ValueError("bool not allowed")
+        max_pb = max(256, min(32000, int(raw_max_pb)))
+    except (TypeError, ValueError):
+        max_pb = int(DEFAULT_PUBLIC_MINDBOARD_POLICY["max_piggyback_chars"])
+    ro_post_raw = src.get("readonly_allow_post", DEFAULT_PUBLIC_MINDBOARD_POLICY["readonly_allow_post"])
+    ro_post = parse_bool_flag(ro_post_raw, default=True) if isinstance(ro_post_raw, str) else bool(ro_post_raw)
+    scope_guard = str(src.get("scope_guard", DEFAULT_PUBLIC_MINDBOARD_POLICY["scope_guard"]) or "").strip().lower()
+    if scope_guard not in ("record_only", "lock_initial"):
+        scope_guard = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["scope_guard"])
+    return {
+        "mode": mode,
+        "isolation": isolation,
+        "session_id_policy": sid_pol,
+        "instructions_mode": instr_mode,
+        "piggyback_mode": pb_mode,
+        "max_piggyback_chars": max_pb,
+        "readonly_allow_post": ro_post,
+        "scope_guard": scope_guard,
+    }
+
+
+def resolve_effective_mindboard_policy(
+    policy_obj: Any = None,
+    policy_dict: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve normalized `mindboard_policy` dict across Seat A `ConfigPolicy`, `service.json`, and env vars."""
+    merged: Dict[str, Any] = dict(DEFAULT_PUBLIC_MINDBOARD_POLICY)
+    has_in_mem_mode = False
+    if policy_obj is not None:
+        cfg_mb = _read_cfg_mindboard_policy(policy_obj)
+        if isinstance(cfg_mb, dict):
+            merged.update(cfg_mb)
+        getter = getattr(policy_obj, "get_mindboard_policy", None)
+        if callable(getter):
+            try:
+                got = getter()
+                if isinstance(got, dict):
+                    merged.update(got)
+                    if "mode" in got:
+                        has_in_mem_mode = True
+            except Exception:
+                pass
+        elif isinstance(getattr(policy_obj, "mindboard_policy", None), dict):
+            mb_attr = dict(getattr(policy_obj, "mindboard_policy"))
+            merged.update(mb_attr)
+            if "mode" in mb_attr:
+                has_in_mem_mode = True
+    if isinstance(policy_dict, dict) and isinstance(policy_dict.get("mindboard_policy"), dict):
+        mb_d = dict(policy_dict["mindboard_policy"])
+        merged.update(mb_d)
+        if "mode" in mb_d:
+            has_in_mem_mode = True
+
+    env_dis = (
+        os.environ.get("COSMOS_DISABLE_MINDBOARD")
+        or os.environ.get("LOCALPC_DISABLE_MINDBOARD")
+        or ""
+    ).strip().lower()
+    env_mode = (
+        os.environ.get("COSMOS_MINDBOARD_MODE")
+        or os.environ.get("LOCALPC_MINDBOARD_MODE")
+        or ""
+    ).strip().lower()
+    if env_dis in ("1", "true", "yes", "on"):
+        merged["mode"] = "off"
+    elif env_mode in ("off", "solo", "collab") and not has_in_mem_mode:
+        merged["mode"] = env_mode
+    elif env_mode in ("off", "solo", "collab") and policy_obj is not None and not isinstance(getattr(policy_obj, "mindboard_policy", None), dict):
+        merged["mode"] = env_mode
+    return normalize_mindboard_policy_dict(merged)
+
+
+def _merge_mindboard_fields_into_payload(result: Any, extra_fields: Dict[str, Any], mb_mod: Any = None) -> Any:
+    """Safely attach Mindboard sideband fields to either a `dict` or multimodal `list` `content[0]` JSON block."""
+    if not extra_fields:
+        return result
+    attach_fn = getattr(mb_mod, "attach_sideband_fields_to_result", None) if mb_mod is not None else None
+    if isinstance(result, dict):
+        if callable(attach_fn):
+            try:
+                return attach_fn(result, extra_fields)
+            except Exception:
+                pass
+        merged = dict(result)
+        for k, v in extra_fields.items():
+            if k not in merged:
+                merged[k] = v
+        return merged
+    if isinstance(result, list) and result:
+        if callable(attach_fn):
+            try:
+                cand = attach_fn(result, extra_fields)
+                if cand is not result:
+                    return cand
+            except Exception:
+                pass
+        first = result[0]
+        if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+            try:
+                parsed = json.loads(first["text"])
+                if isinstance(parsed, dict):
+                    changed = False
+                    for k, v in extra_fields.items():
+                        if k not in parsed:
+                            parsed[k] = v
+                            changed = True
+                    if changed:
+                        out_l = list(result)
+                        out_l[0] = {**first, "text": json.dumps(parsed, ensure_ascii=False)}
+                        return out_l
+                    return result
+            except Exception:
+                pass
+        elif hasattr(first, "type") and getattr(first, "type", None) == "text" and isinstance(getattr(first, "text", None), str):
+            try:
+                parsed_obj = json.loads(getattr(first, "text"))
+                if isinstance(parsed_obj, dict):
+                    changed_o = False
+                    for k, v in extra_fields.items():
+                        if k not in parsed_obj:
+                            parsed_obj[k] = v
+                            changed_o = True
+                    if changed_o:
+                        out_lo = list(result)
+                        out_lo[0] = type(first)(type="text", text=json.dumps(parsed_obj, ensure_ascii=False))
+                        return out_lo
+                    return result
+            except Exception:
+                pass
+        out_ins = list(result)
+        out_ins.insert(0, {"type": "text", "text": json.dumps({"ok": True, **extra_fields}, ensure_ascii=False)})
+        return out_ins
+    return result
 
 
 @dataclass(frozen=True)
@@ -2101,7 +2334,143 @@ class SessionSidebandTracker(ExecutionHook):
                     }
         return None
 
+    def _resolve_mindboard_policy(self) -> Dict[str, Any]:
+        pol_snap: Dict[str, Any] = {}
+        if self._policy_getter is not None:
+            try:
+                raw_p = self._policy_getter()
+                if isinstance(raw_p, dict):
+                    pol_snap = dict(raw_p)
+            except Exception:
+                pol_snap = {}
+        eff_pol = self._policy or getattr(self._guard, "policy", None)
+        return resolve_effective_mindboard_policy(eff_pol, pol_snap)
+
+    @staticmethod
+    def _is_ctx_mutating_or_exec(ctx: ToolCallContext) -> bool:
+        if ctx.base_name == "blackboard":
+            act_l = str(ctx.arguments.get("action") or "").strip().lower()
+            return act_l in ("post_board", "post")
+        if ctx.base_name in MIXED_TOOL_READONLY_ACTIONS:
+            is_ro_sub, _ = is_mixed_tool_readonly_action(ctx.base_name, ctx.arguments)
+            if ctx.base_name == "bg_command" and str(ctx.arguments.get("action") or "").strip().lower() == "check_update":
+                is_ro_sub = True
+            return not is_ro_sub
+        return ctx.safety_band in (SafetyBand.WORKSPACE_WRITE, SafetyBand.WORKSPACE_EXEC, SafetyBand.HOST_ADMIN)
+
+    def _attach_mindboard_sideband(
+        self,
+        ctx: ToolCallContext,
+        out_payload: Any,
+        *,
+        target_summary: str = "",
+        is_mutating_or_exec: Optional[bool] = None,
+    ) -> Any:
+        try:
+            mb_mod = load_mindboard_module()
+            if mb_mod is None:
+                return out_payload
+            collect_fn = getattr(mb_mod, "collect_sideband_piggyback", None)
+            if not callable(collect_fn):
+                return out_payload
+            mb_pol = self._resolve_mindboard_policy()
+            mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+            pb_mode = str(mb_pol.get("piggyback_mode") or "all_tools").strip().lower()
+            if mb_mode == "off" or pb_mode == "off":
+                return out_payload
+            ws_roots, _ = self._configured_workspace_roots({})
+            ws_root = ws_roots[0] if ws_roots else None
+            st_root = self._guard.effective_state_root() if self._guard is not None else None
+            explicit_sid = str(getattr(ctx, "session_id", "") or ctx.arguments.get("session_id") or "")
+            eff_mut = self._is_ctx_mutating_or_exec(ctx) if is_mutating_or_exec is None else bool(is_mutating_or_exec)
+            cand_kwargs: Dict[str, Any] = {
+                "state_root": st_root,
+                "workspace_root": ws_root,
+                "guard": self._guard,
+                "isolation": str(mb_pol.get("isolation") or "per_workspace"),
+                "mode": mb_mode,
+                "session_id": explicit_sid,
+                "explicit_session_id": explicit_sid,
+                "caller": str(ctx.caller or ""),
+                "mcp_session_header": str(ctx.session_hint or ""),
+                "transport_hint": str(ctx.session_hint or "http"),
+                "conn_fingerprint": str(ctx.session_hint or "http"),
+                "tool_name": str(ctx.resolved_name or ctx.base_name or ""),
+                "tool_base_name": str(ctx.base_name or ""),
+                "target_summary": str(target_summary or ""),
+                "session_id_policy": str(mb_pol.get("session_id_policy") or "auto"),
+                "piggyback_mode": pb_mode,
+                "max_piggyback_chars": int(mb_pol.get("max_piggyback_chars") or 4000),
+                "is_mutating_or_exec": eff_mut,
+            }
+            resolve_db_fn = getattr(mb_mod, "resolve_mindboard_db_path", None)
+            if callable(resolve_db_fn):
+                try:
+                    cand_kwargs["db_path"] = resolve_db_fn(
+                        state_root=st_root,
+                        workspace_root=ws_root,
+                        guard=self._guard,
+                        isolation=cand_kwargs["isolation"],
+                    )
+                except Exception:
+                    pass
+            try:
+                sig = inspect.signature(collect_fn)
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                call_kw = (
+                    cand_kwargs
+                    if has_varkw
+                    else {
+                        k: v
+                        for k, v in cand_kwargs.items()
+                        if k in sig.parameters
+                        and sig.parameters[k].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                    }
+                )
+            except (TypeError, ValueError):
+                call_kw = cand_kwargs
+            mb_extra = collect_fn(**call_kw)
+            if not isinstance(mb_extra, dict) or not mb_extra:
+                return out_payload
+            return _merge_mindboard_fields_into_payload(out_payload, mb_extra, mb_mod=mb_mod)
+        except Exception:
+            return out_payload
+
     def before_call(self, ctx: ToolCallContext) -> Optional[Dict[str, Any]]:
+        if is_mindboard_configured_or_available(self._policy or getattr(self._guard, "policy", None)):
+            mb_pol = self._resolve_mindboard_policy()
+            if (
+                str(mb_pol.get("mode") or "solo").strip().lower() != "off"
+                and str(mb_pol.get("session_id_policy") or "auto").strip().lower() == "strict"
+            ):
+                if self._is_ctx_mutating_or_exec(ctx):
+                    raw_sid = getattr(ctx, "session_id", "") or ctx.arguments.get("session_id")
+                    mb_mod = load_mindboard_module()
+                    extract_fn = getattr(mb_mod, "extract_usable_caller_id", None) if mb_mod is not None else None
+                    if callable(extract_fn):
+                        try:
+                            eff_sid = str(extract_fn(raw_sid, ctx.caller) or "").strip()
+                        except TypeError:
+                            eff_sid = _normalize_explicit_session_id(raw_sid) or _normalize_explicit_session_id(ctx.caller)
+                    else:
+                        eff_sid = _normalize_explicit_session_id(raw_sid) or _normalize_explicit_session_id(ctx.caller)
+                    if not eff_sid:
+                        mint_fn = (
+                            getattr(mb_mod, "mint_session_id", None)
+                            or getattr(mb_mod, "mint_short_session_id", None)
+                        ) if mb_mod is not None else None
+                        suggested = str(mint_fn()) if callable(mint_fn) else f"s-{secrets.token_hex(3)}"
+                        eff_pfx = ctx.prefix or "pc"
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_SESSION_ID_REQUIRED",
+                            "tool": ctx.resolved_name,
+                            "suggested_session_id": suggested,
+                            "error": (
+                                f"[SESSION_ID REQUIRED]: `mindboard_policy.session_id_policy='strict'` requires an explicit `session_id` "
+                                f"on `{ctx.resolved_name}` (pass `session_id='{suggested}'` or call `{eff_pfx}_think(session_id='new', scope='...')` first)."
+                            ),
+                        }
         if ctx.base_name != "write_file":
             return None
         raw_path = str(ctx.arguments.get("path") or "").strip()
@@ -2167,46 +2536,57 @@ class SessionSidebandTracker(ExecutionHook):
             and not ctx.readonly_endpoint
         )
 
-        # Handle multimodal list `[TextContent-dict, ImageContent-dict]` from `read_file` on images
-        if isinstance(result, list) and base == "read_file" and error is None:
-            img_meta: Optional[Dict[str, Any]] = None
-            first_txt_idx = -1
-            for idx, blk in enumerate(result):
-                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
-                    try:
-                        cand_meta = json.loads(blk["text"])
-                        if isinstance(cand_meta, dict):
-                            img_meta = cand_meta
-                            first_txt_idx = idx
-                            break
-                    except Exception:
-                        pass
-            eff_img_path = str((img_meta or {}).get("path") or raw_target).strip()
-            if eff_img_path:
-                self.record_read(session_key, ctx.caller, eff_img_path)
-            with self._lock:
-                self._error_streaks.pop((session_key, self._norm_path(eff_img_path) or base), None)
-            bundle = self._collect_project_instructions_bundle(
-                ctx=ctx,
-                session_key=session_key,
-                base=base,
-                resolved_path=eff_img_path,
-                out=img_meta or {},
-                prefix=prefix,
-                exposed=exposed,
-                is_ok=True,
-            )
-            if bundle:
+        # Handle multimodal block lists `[TextContent-dict, ImageContent/AudioContent/EmbeddedResource, ...]`
+        if isinstance(result, list) and error is None:
+            if base == "read_file":
+                img_meta: Optional[Dict[str, Any]] = None
+                first_txt_idx = -1
+                for idx, blk in enumerate(result):
+                    if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                        try:
+                            cand_meta = json.loads(blk["text"])
+                            if isinstance(cand_meta, dict):
+                                img_meta = cand_meta
+                                first_txt_idx = idx
+                                break
+                        except Exception:
+                            pass
+                eff_img_path = str((img_meta or {}).get("path") or raw_target).strip()
+                if eff_img_path:
+                    self.record_read(session_key, ctx.caller, eff_img_path)
+                with self._lock:
+                    self._error_streaks.pop((session_key, self._norm_path(eff_img_path) or base), None)
+                bundle = self._collect_project_instructions_bundle(
+                    ctx=ctx,
+                    session_key=session_key,
+                    base=base,
+                    resolved_path=eff_img_path,
+                    out=img_meta or {},
+                    prefix=prefix,
+                    exposed=exposed,
+                    is_ok=True,
+                )
                 out_blocks = list(result)
-                if first_txt_idx >= 0 and img_meta is not None:
-                    merged_meta = _merge_rules_bundle_top(bundle, img_meta)
-                    upd_blk = dict(out_blocks[first_txt_idx])
-                    upd_blk["text"] = json.dumps(merged_meta, ensure_ascii=False)
-                    out_blocks[first_txt_idx] = upd_blk
-                else:
-                    out_blocks.insert(0, {"type": "text", "text": json.dumps(_merge_rules_bundle_top(bundle, {}), ensure_ascii=False)})
-                return out_blocks
-            return result
+                if bundle:
+                    if first_txt_idx >= 0 and img_meta is not None:
+                        merged_meta = _merge_rules_bundle_top(bundle, img_meta)
+                        upd_blk = dict(out_blocks[first_txt_idx])
+                        upd_blk["text"] = json.dumps(merged_meta, ensure_ascii=False)
+                        out_blocks[first_txt_idx] = upd_blk
+                    else:
+                        out_blocks.insert(0, {"type": "text", "text": json.dumps(_merge_rules_bundle_top(bundle, {}), ensure_ascii=False)})
+                return self._attach_mindboard_sideband(
+                    ctx,
+                    out_blocks,
+                    target_summary=eff_img_path or base,
+                    is_mutating_or_exec=False,
+                )
+            return self._attach_mindboard_sideband(
+                ctx,
+                list(result),
+                target_summary=raw_target or base,
+                is_mutating_or_exec=is_write_op,
+            )
 
         if not isinstance(result, dict):
             if error is not None:
@@ -2577,6 +2957,12 @@ class SessionSidebandTracker(ExecutionHook):
             )
             if bundle:
                 out = _merge_rules_bundle_top(bundle, out)
+        if not blocked_by_security:
+            out = self._attach_mindboard_sideband(
+                ctx,
+                out,
+                target_summary=resolved_path or base,
+            )
         return out
 
     def after_remote_call(

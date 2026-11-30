@@ -58,6 +58,55 @@ GEMINI_TASK_MODE_HOWTO: str = (
     "<workspace_dir>/artifacts/<name>.<ext>; Step 2: In the next turn, open <workspace_dir>/artifacts/<name>.<ext> "
     "with your local file viewer to natively inspect audio prosody/clipping, video frames+audio, or full PDF page screenshots."
 )
+_GEMINI_HOWTO_INLINE_RE = re.compile(
+    r"\s*Step 1:\s*Decode the Base64 from the spilled tool_output_artifacts[^\r\n]*"
+    r"|\s*\[Gemini 两步沙盒直听/直看说明\][^\r\n]*"
+)
+
+
+def _strip_gemini_howto_from_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip Gemini-only `task_mode_howto` / `gemini_sandbox_howto` metadata and inline text from `blocks[0]`."""
+    if not blocks or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text":
+        return blocks
+    raw_txt = blocks[0].get("text")
+    if not isinstance(raw_txt, str) or not raw_txt:
+        return blocks
+    out = list(blocks)
+    st = raw_txt.strip()
+    if st.startswith("{") and st.endswith("}"):
+        try:
+            doc = json.loads(st)
+            if isinstance(doc, dict):
+                popped_howtos: List[str] = []
+                changed_doc = False
+                for key in ("task_mode_howto", "gemini_sandbox_howto"):
+                    if key in doc:
+                        val = doc.pop(key)
+                        changed_doc = True
+                        if isinstance(val, str) and val.strip():
+                            popped_howtos.append(val.strip())
+                for dk, dv in list(doc.items()):
+                    if isinstance(dv, str) and dv:
+                        cleaned_v = dv
+                        for h_str in popped_howtos:
+                            if h_str in cleaned_v:
+                                cleaned_v = cleaned_v.replace(h_str, "").rstrip()
+                        cleaned_v = _GEMINI_HOWTO_INLINE_RE.sub("", cleaned_v).rstrip()
+                        if cleaned_v != dv:
+                            doc[dk] = cleaned_v
+                            changed_doc = True
+                if changed_doc:
+                    out[0] = {**out[0], "text": json.dumps(doc, ensure_ascii=False)}
+                return out
+        except Exception:
+            pass
+    cleaned_plain = _GEMINI_HOWTO_INLINE_RE.sub("", raw_txt).strip()
+    if cleaned_plain != raw_txt:
+        if cleaned_plain:
+            out[0] = {**out[0], "text": cleaned_plain}
+        else:
+            out = out[1:]
+    return out
 
 
 def _is_google_ua(user_agent: str) -> bool:
@@ -282,13 +331,18 @@ def _format_mcp_content_blocks(
                     continue
             out_c.append(blk)
         if omitted_cnt > 0:
+            out_c = _strip_gemini_howto_from_blocks(out_c)
             if out_c and out_c[0].get("type") == "text":
                 try:
                     mc0 = json.loads(str(out_c[0].get("text") or ""))
                 except Exception:
                     mc0 = None
                 if isinstance(mc0, dict):
-                    mc_upd = {k: v for k, v in mc0.items() if k != "task_mode_howto"}
+                    mc_upd = {
+                        k: v
+                        for k, v in mc0.items()
+                        if k not in ("task_mode_howto", "gemini_sandbox_howto")
+                    }
                     mc_upd["binary_resource_omitted_for_host"] = True
                     mc_upd["omitted_binary_blocks"] = omitted_cnt
                     out_c[0] = {"type": "text", "text": json.dumps(mc_upd, ensure_ascii=False)}
@@ -566,7 +620,22 @@ class JsonRpcLiteServer:
 
                 if path in ("/mcp", "/mcp/readonly"):
                     try:
-                        rpc_msg = json.loads(body_bytes.decode("utf-8"))
+                        decoded_body = body_bytes.decode("utf-8")
+                    except UnicodeDecodeError as ude:
+                        self._send_json(
+                            400,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32700,
+                                    "message": f"Parse error: request body is not valid UTF-8 ({ude.reason} at byte {ude.start}).",
+                                },
+                            },
+                        )
+                        return
+                    try:
+                        rpc_msg = json.loads(decoded_body)
                     except Exception:
                         self._send_json(
                             400,

@@ -719,7 +719,18 @@ def build_trusted_gateway_endpoint(
     pub_prefix = raw_path if (raw_path and re.match(r"^/[a-zA-Z0-9._~/-]+$", raw_path) and ".." not in raw_path and "//" not in raw_path) else ""
     is_lb = host in _LOOPBACK_HOSTNAMES or (host == "testserver" and _is_testserver_host_allowed())
     eff_gw_id = str(gateway_id or ("loopback" if is_lb else "default")).strip() or "default"
-    eff_tm = str(tunnel_mode or ("local" if is_lb else "")).strip().lower()
+    if not tunnel_mode and not is_lb:
+        if host.endswith(".workers.dev"):
+            inferred_tm = "workers_dev"
+        elif host.endswith(".trycloudflare.com"):
+            inferred_tm = "cloudflare"
+        elif host.endswith(".srv.us"):
+            inferred_tm = "srv_us"
+        else:
+            inferred_tm = ""
+    else:
+        inferred_tm = ""
+    eff_tm = str(tunnel_mode or ("local" if is_lb else inferred_tm)).strip().lower()
     _ = local_port
     base_url = f"{scheme}://{authority}{pub_prefix}"
     return TrustedGatewayEndpoint(

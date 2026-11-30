@@ -36,6 +36,9 @@
   var inFlightMutations = 0;
   var lastMutationAt = 0;
   var toolsSafetyReqSeq = 0;
+  var mindboardPolicyReqSeq = 0;
+  var mindboardOverviewReqSeq = 0;
+  var mindboardOverviewCache = null;
 
   // Skills Center state
   var selectedSkillName = "";
@@ -1337,6 +1340,9 @@
     if ($("wb-project-rules-jump-btn")) {
       $("wb-project-rules-jump-btn").classList.toggle("is-off", rulesMode === "off");
     }
+
+    var mbPol = resolveEffectiveMindboardPolicy(tc, state);
+    renderMindboardPolicyUI(mbPol);
 
     var lbChk = $("chk-allow-loopback-dev");
     var lbBox = $("allow-loopback-dev-box");
@@ -5803,6 +5809,8 @@
       });
     }
 
+    bindMindboardEvents();
+
     if ($("chk-allow-loopback-dev")) {
       $("chk-allow-loopback-dev").addEventListener("change", function () {
         if ($("chk-allow-loopback-dev").disabled) return;
@@ -6410,6 +6418,14 @@
             if (state.tools_center && typeof state.tools_center === "object") {
               state.tools_center.enable_sandbox_hook = Boolean(d.enable_sandbox_hook);
             }
+          }
+
+          if (d.mindboard_policy && typeof d.mindboard_policy === "object") {
+            state.mindboard_policy = d.mindboard_policy;
+            if (state.tools_center && typeof state.tools_center === "object") {
+              state.tools_center.mindboard_policy = d.mindboard_policy;
+            }
+            renderMindboardPolicyUI(resolveEffectiveMindboardPolicy(state.tools_center || {}, state));
           }
 
           if (d.state_revision !== undefined && d.state_revision !== null) {
@@ -7070,6 +7086,487 @@
       $("ob-copy-skill-btn").addEventListener("click", function () {
         var targetSkillBtn = obState.host === "chatgpt" ? $("copy-chatgpt-skill-btn") : $("copy-wake-skill-btn");
         if (targetSkillBtn) targetSkillBtn.click();
+      });
+    }
+  }
+
+  var DEFAULT_MINDBOARD_POLICY_UI = {
+    mode: "solo",
+    isolation: "per_workspace",
+    session_id_policy: "auto",
+    instructions_mode: "on_demand",
+    piggyback_mode: "all_tools",
+    max_piggyback_chars: 4000,
+    readonly_allow_post: true,
+    scope_guard: "record_only",
+  };
+
+  function resolveEffectiveMindboardPolicy(tc, doc) {
+    var src =
+      (tc && tc.mindboard_policy && typeof tc.mindboard_policy === "object" && tc.mindboard_policy) ||
+      (doc && doc.mindboard_policy && typeof doc.mindboard_policy === "object" && doc.mindboard_policy) ||
+      {};
+    var mode = src.mode === "off" || src.mode === "solo" || src.mode === "collab" ? src.mode : DEFAULT_MINDBOARD_POLICY_UI.mode;
+    var isolation = src.isolation === "global" ? "global" : "per_workspace";
+    var sidPol =
+      src.session_id_policy === "nudge" || src.session_id_policy === "strict" ? src.session_id_policy : "auto";
+    var instMode =
+      src.instructions_mode === "off" || src.instructions_mode === "proactive"
+        ? src.instructions_mode
+        : "on_demand";
+    var piggyMode =
+      src.piggyback_mode === "mindboard_only" || src.piggyback_mode === "off"
+        ? src.piggyback_mode
+        : "all_tools";
+    var maxChars = Number(src.max_piggyback_chars);
+    if (!Number.isFinite(maxChars)) maxChars = 4000;
+    maxChars = Math.max(256, Math.min(32000, Math.round(maxChars)));
+    var roAllow = src.readonly_allow_post !== undefined ? Boolean(src.readonly_allow_post) : true;
+    var scopeGuard = src.scope_guard === "lock_initial" ? "lock_initial" : "record_only";
+    return {
+      mode: mode,
+      isolation: isolation,
+      session_id_policy: sidPol,
+      instructions_mode: instMode,
+      piggyback_mode: piggyMode,
+      max_piggyback_chars: maxChars,
+      readonly_allow_post: roAllow,
+      scope_guard: scopeGuard,
+    };
+  }
+
+  function renderMindboardPolicyUI(mb) {
+    if (!mb) return;
+    document.querySelectorAll("[data-mindboard-mode]").forEach(function (btn) {
+      var m = btn.getAttribute("data-mindboard-mode");
+      var isAct = m === mb.mode;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-checked", isAct ? "true" : "false");
+    });
+
+    if ($("mindboard-mode-desc")) {
+      $("mindboard-mode-desc").textContent =
+        mb.mode === "off"
+          ? "隐藏思考与黑板工具及 session_id 参数，零额外上下文开销"
+          : mb.mode === "collab"
+          ? "开启 think + blackboard 跨会话黑板与全工具顺路收信，支持多窗口协同与人工批注"
+          : "开启 think 原地认知槽位，自动兜底会话 ID，按工作目录隔离，单人零打扰";
+    }
+
+    document.querySelectorAll("[data-mb-field]").forEach(function (btn) {
+      var field = btn.getAttribute("data-mb-field");
+      var val = btn.getAttribute("data-mb-val");
+      var isAct = field && String(mb[field]) === String(val);
+      btn.classList.toggle("active", Boolean(isAct));
+      btn.setAttribute("aria-checked", isAct ? "true" : "false");
+    });
+
+    var charsInp = $("mindboard-max-piggyback-chars");
+    if (charsInp && document.activeElement !== charsInp) {
+      charsInp.value = String(mb.max_piggyback_chars);
+    }
+
+    if ($("chk-mindboard-readonly-post")) {
+      $("chk-mindboard-readonly-post").checked = Boolean(mb.readonly_allow_post);
+    }
+    if ($("chk-mindboard-lock-scope")) {
+      $("chk-mindboard-lock-scope").checked = mb.scope_guard === "lock_initial";
+    }
+  }
+
+  function saveMindboardPolicyPatch(patch) {
+    var reqSeq = ++mindboardPolicyReqSeq;
+    return apiFetch("/api/studio/mindboard/policy", {
+      method: "POST",
+      body: { mindboard_policy: patch },
+    }).then(function (d) {
+      if (reqSeq !== mindboardPolicyReqSeq) return d;
+      if (!d || !d.ok) {
+        showToast((d && d.error) || "更新思考工作台策略失败", true);
+        apiFetch("/api/studio/state").then(renderAll);
+        return d;
+      }
+      renderAll(d);
+      showToast(d.message || "思考工作台策略已生效", false);
+      if ($("mindboard-radar-details") && $("mindboard-radar-details").open && patch.isolation) {
+        refreshMindboardOverview(true);
+      }
+      return d;
+    });
+  }
+
+  function formatMindboardScopePair(initialScope, currentScope) {
+    function normScope(v) {
+      if (Array.isArray(v)) return v.filter(Boolean).join(", ");
+      return String(v || "").trim();
+    }
+    var initStr = normScope(initialScope);
+    var curStr = normScope(currentScope);
+    if (initStr && curStr) return initStr + " -> " + curStr;
+    if (curStr) return curStr + " -> " + curStr;
+    if (initStr) return initStr + " -> " + initStr;
+    return "";
+  }
+
+  function formatMindboardTimestamp(rawTs) {
+    if (rawTs === undefined || rawTs === null || rawTs === "") return "";
+    var num = Number(rawTs);
+    var dt = Number.isFinite(num)
+      ? new Date(num > 1e12 ? num : num * 1000)
+      : new Date(String(rawTs));
+    if (isNaN(dt.getTime())) return String(rawTs);
+    var hh = String(dt.getHours()).padStart(2, "0");
+    var mm = String(dt.getMinutes()).padStart(2, "0");
+    var ss = String(dt.getSeconds()).padStart(2, "0");
+    return hh + ":" + mm + ":" + ss;
+  }
+
+  function mapMindboardSessionStatus(rawStatus) {
+    var s = String(rawStatus || "active").trim().toLowerCase();
+    if (s === "blocked" || s === "waiting" || s === "paused" || s === "needs_human") {
+      return { label: "阻塞待决", cls: "is-blocked" };
+    }
+    if (s === "done" || s === "completed" || s === "resolved" || s === "closed") {
+      return { label: "已完成", cls: "is-done" };
+    }
+    if (s === "idle" || s === "stale") {
+      return { label: "空闲", cls: "" };
+    }
+    return { label: "进行中", cls: "is-active" };
+  }
+
+  function renderMindboardOverview(doc) {
+    mindboardOverviewCache = doc || {};
+    var sessions = Array.isArray(doc && doc.sessions) ? doc.sessions : [];
+    var messages = Array.isArray(doc && doc.messages)
+      ? doc.messages
+      : Array.isArray(doc && doc.public_posts)
+      ? doc.public_posts
+      : [];
+
+    if ($("mindboard-radar-summary-count")) {
+      $("mindboard-radar-summary-count").textContent = sessions.length + " 个活跃会话";
+    }
+    if ($("mindboard-sessions-count")) {
+      $("mindboard-sessions-count").textContent = String(sessions.length);
+    }
+    if ($("mindboard-messages-count")) {
+      $("mindboard-messages-count").textContent = String(messages.length);
+    }
+
+    var sList = $("mindboard-sessions-list");
+    if (sList) {
+      sList.textContent = "";
+      if (!sessions.length) {
+        var emptyS = document.createElement("div");
+        emptyS.className = "mb-empty-hint";
+        emptyS.textContent = "暂无活跃思考会话（智能体调用思考或黑板工具后将在此实时显示）";
+        sList.appendChild(emptyS);
+      } else {
+        sessions.forEach(function (sess) {
+          var sid = String(sess.session_id || sess.id || sess.caller || "").trim() || "unknown";
+          var title = String(sess.title || sess.goal || sess.summary || sess.task || "").trim() || "未命名会话";
+          var scopePair = formatMindboardScopePair(sess.initial_scope, sess.current_scope || sess.scope);
+          var openCnt =
+            typeof sess.open_questions_count === "number"
+              ? sess.open_questions_count
+              : typeof sess.pending_questions_count === "number"
+              ? sess.pending_questions_count
+              : Array.isArray(sess.open_questions)
+              ? sess.open_questions.length
+              : Array.isArray(sess.unresolved_questions)
+              ? sess.unresolved_questions.length
+              : Number(sess.unresolved_count || 0);
+          if (!Number.isFinite(openCnt) || openCnt < 0) openCnt = 0;
+          var stInfo = mapMindboardSessionStatus(sess.status || sess.phase);
+
+          var row = document.createElement("div");
+          row.className = "mb-session-row";
+          row.setAttribute("data-mb-session-id", sid);
+
+          var top = document.createElement("div");
+          top.className = "mb-session-top";
+
+          var badges = document.createElement("div");
+          badges.className = "mb-session-badges";
+
+          var idCode = document.createElement("span");
+          idCode.className = "mb-session-id-code";
+          idCode.textContent = sid;
+          badges.appendChild(idCode);
+
+          var stPill = document.createElement("span");
+          stPill.className = "mb-status-pill" + (stInfo.cls ? " " + stInfo.cls : "");
+          stPill.textContent = stInfo.label;
+          badges.appendChild(stPill);
+
+          var qBadge = document.createElement("span");
+          qBadge.className = "mb-q-count mb-tabular-num" + (openCnt > 0 ? " has-open" : "");
+          qBadge.textContent = "待解问题 " + openCnt;
+          badges.appendChild(qBadge);
+
+          if (sess.scope_unlocked) {
+            var ulTag = document.createElement("span");
+            ulTag.className = "tag tag-muted";
+            ulTag.textContent = "责任域已解锁";
+            badges.appendChild(ulTag);
+          } else if (sess.scope_locked) {
+            var lkTag = document.createElement("span");
+            lkTag.className = "tag tag-muted";
+            lkTag.textContent = "责任域已锁定";
+            badges.appendChild(lkTag);
+          }
+
+          var pickBtn = document.createElement("button");
+          pickBtn.type = "button";
+          pickBtn.className = "btn btn-sm mb-pick-session-btn";
+          pickBtn.textContent = "点选批注";
+          pickBtn.addEventListener("click", function () {
+            if ($("mindboard-target-session-input")) {
+              $("mindboard-target-session-input").value = sid;
+            }
+            if ($("mindboard-annotate-content-input")) {
+              $("mindboard-annotate-content-input").focus();
+            }
+            showToast("已选择目标会话：" + sid, false);
+          });
+
+          top.appendChild(badges);
+          top.appendChild(pickBtn);
+          row.appendChild(top);
+
+          var titleEl = document.createElement("div");
+          titleEl.className = "mb-session-title";
+          titleEl.textContent = title;
+          row.appendChild(titleEl);
+
+          var scopeEl = document.createElement("div");
+          scopeEl.className = "mb-session-scope";
+          scopeEl.textContent = scopePair || "未声明范围";
+          row.appendChild(scopeEl);
+
+          sList.appendChild(row);
+        });
+      }
+    }
+
+    var mList = $("mindboard-messages-list");
+    if (mList) {
+      mList.textContent = "";
+      if (!messages.length) {
+        var emptyM = document.createElement("div");
+        emptyM.className = "mb-empty-hint";
+        emptyM.textContent = "暂无公开黑板消息";
+        mList.appendChild(emptyM);
+      } else {
+        messages.forEach(function (msg) {
+          var sender = String(msg.from_id || msg.session_id || msg.sender || msg.author || "session").trim();
+          var rawTo = msg.to_ids || msg.to_id || msg.target_id || [];
+          var toStr = Array.isArray(rawTo) ? rawTo.filter(Boolean).join(", ") : String(rawTo || "").trim();
+          var bodyTxt = String(msg.content || msg.message || msg.text || msg.body || "").trim();
+          var timeStr = formatMindboardTimestamp(msg.created_at || msg.ts || msg.timestamp || msg.updated_at);
+
+          var row = document.createElement("div");
+          row.className = "mb-message-row";
+
+          var top = document.createElement("div");
+          top.className = "mb-message-top";
+
+          var meta = document.createElement("div");
+          meta.className = "mb-message-meta";
+
+          var fromSpan = document.createElement("span");
+          fromSpan.className = "mb-session-id-code";
+          fromSpan.textContent = sender === "human" ? "人工批注" : sender;
+          meta.appendChild(fromSpan);
+
+          var arrowSpan = document.createElement("span");
+          arrowSpan.textContent = "->";
+          meta.appendChild(arrowSpan);
+
+          var toSpan = document.createElement("span");
+          toSpan.className = toStr ? "mb-session-id-code" : "item-meta";
+          toSpan.textContent = toStr || "公开黑板";
+          meta.appendChild(toSpan);
+
+          top.appendChild(meta);
+
+          if (timeStr) {
+            var tEl = document.createElement("span");
+            tEl.className = "mb-message-time mb-tabular-num";
+            tEl.textContent = timeStr;
+            top.appendChild(tEl);
+          }
+
+          row.appendChild(top);
+
+          var bodyEl = document.createElement("div");
+          bodyEl.className = "mb-message-body";
+          bodyEl.textContent = bodyTxt;
+          row.appendChild(bodyEl);
+
+          mList.appendChild(row);
+        });
+      }
+    }
+  }
+
+  function refreshMindboardOverview(silentToast) {
+    var reqSeq = ++mindboardOverviewReqSeq;
+    var btn = $("mindboard-refresh-radar-btn");
+    if (btn) btn.disabled = true;
+    return apiFetch("/api/studio/mindboard/overview")
+      .then(function (d) {
+        if (btn) btn.disabled = false;
+        if (reqSeq !== mindboardOverviewReqSeq) return d;
+        if (!d || !d.ok) {
+          if (!silentToast) showToast((d && d.error) || "读取会话雷达失败", true);
+          return d;
+        }
+        renderMindboardOverview(d);
+        if (!silentToast) showToast("会话雷达已刷新", false);
+        return d;
+      })
+      .catch(function () {
+        if (btn) btn.disabled = false;
+        if (!silentToast) showToast("读取会话雷达失败", true);
+      });
+  }
+
+  function sendMindboardHumanAnnotation() {
+    var targetInp = $("mindboard-target-session-input");
+    var contentInp = $("mindboard-annotate-content-input");
+    var unlockChk = $("chk-mindboard-unlock-scope");
+    var sendBtn = $("mindboard-send-annotate-btn");
+    var targetId = (targetInp && targetInp.value.trim()) || "";
+    var content = (contentInp && contentInp.value.trim()) || "";
+    var unlockScope = Boolean(unlockChk && unlockChk.checked);
+
+    if (!targetId) {
+      showToast("请先填写或点选目标会话 ID", true);
+      if (targetInp) targetInp.focus();
+      return;
+    }
+    if (!content) {
+      showToast("请输入批注内容", true);
+      if (contentInp) contentInp.focus();
+      return;
+    }
+
+    if (sendBtn) sendBtn.disabled = true;
+    apiFetch("/api/studio/mindboard/annotate", {
+      method: "POST",
+      body: {
+        target_id: targetId,
+        content: content,
+        unlock_scope: unlockScope,
+      },
+    })
+      .then(function (d) {
+        if (sendBtn) sendBtn.disabled = false;
+        if (!d || !d.ok) {
+          showToast((d && d.error) || "发送人工批注失败", true);
+          return;
+        }
+        if (contentInp) contentInp.value = "";
+        if (unlockChk) unlockChk.checked = false;
+        if (d.overview) {
+          renderMindboardOverview(d.overview);
+        } else {
+          refreshMindboardOverview(true);
+        }
+        showToast(d.message || "人工批注已发送", false);
+      })
+      .catch(function () {
+        if (sendBtn) sendBtn.disabled = false;
+        showToast("发送人工批注失败", true);
+      });
+  }
+
+  function bindMindboardEvents() {
+    document.querySelectorAll("[data-mindboard-mode]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var nextMode = btn.getAttribute("data-mindboard-mode");
+        if (!nextMode) return;
+        var curMb = resolveEffectiveMindboardPolicy(state.tools_center || {}, state);
+        var patch = { mode: nextMode };
+        if (nextMode === "collab" && curMb.mode !== "collab") {
+          if (curMb.session_id_policy === "auto") {
+            patch.session_id_policy = "nudge";
+          }
+          if (curMb.instructions_mode === "off") {
+            patch.instructions_mode = "on_demand";
+          }
+        }
+        saveMindboardPolicyPatch(patch);
+      });
+    });
+
+    document.querySelectorAll("[data-mb-field]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var field = btn.getAttribute("data-mb-field");
+        var val = btn.getAttribute("data-mb-val");
+        if (!field || !val) return;
+        var patch = {};
+        patch[field] = val;
+        saveMindboardPolicyPatch(patch);
+      });
+    });
+
+    if ($("save-mindboard-max-chars-btn")) {
+      $("save-mindboard-max-chars-btn").addEventListener("click", function () {
+        var inp = $("mindboard-max-piggyback-chars");
+        var num = Number(inp && inp.value);
+        if (!Number.isFinite(num) || num < 256 || num > 32000) {
+          showToast("字数上限需在 256 到 32000 之间", true);
+          return;
+        }
+        saveMindboardPolicyPatch({ max_piggyback_chars: Math.round(num) });
+      });
+    }
+
+    if ($("chk-mindboard-readonly-post")) {
+      $("chk-mindboard-readonly-post").addEventListener("change", function () {
+        saveMindboardPolicyPatch({
+          readonly_allow_post: Boolean($("chk-mindboard-readonly-post").checked),
+        });
+      });
+    }
+
+    if ($("chk-mindboard-lock-scope")) {
+      $("chk-mindboard-lock-scope").addEventListener("change", function () {
+        saveMindboardPolicyPatch({
+          scope_guard: $("chk-mindboard-lock-scope").checked ? "lock_initial" : "record_only",
+        });
+      });
+    }
+
+    if ($("mindboard-radar-details")) {
+      $("mindboard-radar-details").addEventListener("toggle", function () {
+        if ($("mindboard-radar-details").open) {
+          refreshMindboardOverview(true);
+        }
+      });
+    }
+
+    if ($("mindboard-refresh-radar-btn")) {
+      $("mindboard-refresh-radar-btn").addEventListener("click", function () {
+        refreshMindboardOverview(false);
+      });
+    }
+
+    if ($("mindboard-send-annotate-btn")) {
+      $("mindboard-send-annotate-btn").addEventListener("click", function () {
+        sendMindboardHumanAnnotation();
+      });
+    }
+
+    if ($("mindboard-annotate-content-input")) {
+      $("mindboard-annotate-content-input").addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          sendMindboardHumanAnnotation();
+        }
       });
     }
   }
