@@ -216,7 +216,11 @@ class GatewaySlotRuntime:
     active_sig: str = ""
     pid: Optional[int] = None
     e2e_verified_url: str = ""
+    e2e_ever_verified_url: str = ""
     e2e_probe_error: str = ""
+    e2e_consecutive_failures: int = 0
+    e2e_unhealed_reconnects: int = 0
+    last_e2e_heal_mono: float = 0.0
     # Dual-subchannel state for `instant` (`srv_us` primary + `trycloudflare` backup)
     srvus_url: str = ""
     srvus_status: str = "disabled"
@@ -246,7 +250,11 @@ class GatewaySlotRuntime:
         self.active_sig = ""
         self.pid = None
         self.e2e_verified_url = ""
+        self.e2e_ever_verified_url = ""
         self.e2e_probe_error = ""
+        self.e2e_consecutive_failures = 0
+        self.e2e_unhealed_reconnects = 0
+        self.last_e2e_heal_mono = 0.0
         self.srvus_url = ""
         self.srvus_status = "disabled"
         self.srvus_error = ""
@@ -524,6 +532,10 @@ def _instantiate_workers_supervisor(
     for cb_key in ("on_ready_change", "on_state_change", "on_status_change", "on_url_change"):
         if cb_key in params:
             candidate_kwargs[cb_key] = on_state_change
+            break
+    else:
+        if accepts_var_kw:
+            candidate_kwargs["on_state_change"] = on_state_change
 
     return sup_cls(**candidate_kwargs)
 
@@ -1997,7 +2009,8 @@ class StandaloneSupervisorLoop:
         self._pg_last_base: str = "__unprobed__"
         self._pg_next_probe_mono: float = 0.0
         self._pg_probe_interval_sec: float = 15.0
-        self._workers_e2e_reprobe_interval_sec: float = 180.0
+        self._workers_e2e_reprobe_interval_sec: float = 45.0
+        self._workers_heal_cooldown_sec: float = 15.0
         self._consecutive_relay_failures: int = 0
         self._last_disconnect_reason_zh: str = ""
         self._last_balloon_alert_mono: Optional[float] = None
@@ -2853,7 +2866,10 @@ class StandaloneSupervisorLoop:
                     )
                 with self._status_io_lock:
                     slot.e2e_verified_url = clean_u
+                    slot.e2e_ever_verified_url = clean_u
                     slot.e2e_probe_error = ""
+                    slot.e2e_consecutive_failures = 0
+                    slot.e2e_unhealed_reconnects = 0
                     slot.ready = True
                     slot.ready_url = clean_u
                     slot.state = "ready"
@@ -2870,6 +2886,7 @@ class StandaloneSupervisorLoop:
                 return
 
             body_txt = str(res.get("body") or "")
+            body_low = body_txt.lower()
             raw_err = str(res.get("error") or "workers_public_healthz_failed")
             cf_code = int(res.get("cf_error_code") or 0)
             is_1027 = (
@@ -2877,6 +2894,13 @@ class StandaloneSupervisorLoop:
                 or cf_code == 1027
                 or "1027" in raw_err
                 or "1027" in body_txt
+            )
+            is_do_tunnel_dead = (
+                not is_1027
+                and (
+                    (status_code == 503 and "tunnel_offline" in body_low)
+                    or (status_code == 504 and "gateway_timeout" in body_low)
+                )
             )
             if is_1027:
                 note = raw_err if "1027" in raw_err else f"cf_error_1027_http_{status_code or 1027}"
@@ -2897,20 +2921,28 @@ class StandaloneSupervisorLoop:
                     f"({note})；若在境内使用 *.workers.dev，请确认代理已放行该域名或绑定自定义域名。"
                 )
 
+            now_fail_mono = time.monotonic()
+            trigger_heal = False
+            heal_reason = ""
+            heal_attempt_no = 0
             with self._status_io_lock:
-                slot.consecutive_failures = int(getattr(slot, "consecutive_failures", 0) or 0) + 1
+                slot.e2e_consecutive_failures = int(getattr(slot, "e2e_consecutive_failures", 0) or 0) + 1
+                slot.consecutive_failures = slot.e2e_consecutive_failures
                 if (
                     recheck_existing
                     and slot.ready
                     and slot.e2e_verified_url == clean_u
                     and status_code == 0
                     and not is_1027
-                    and slot.consecutive_failures < 2
+                    and slot.e2e_consecutive_failures < 2
                 ):
                     slot.probe_note = note[:240]
-                    slot.next_reprobe_mono = time.monotonic() + 30.0
+                    slot.next_reprobe_mono = now_fail_mono + min(
+                        5.0, max(0.05, float(self._tunnel_reprobe_interval_sec))
+                    )
                     self._write_daemon_status_locked(state_label="running", last_error=self._last_tunnel_error)
                     return
+
                 slot.e2e_verified_url = ""
                 slot.e2e_probe_error = err_msg
                 slot.ready = False
@@ -2918,11 +2950,60 @@ class StandaloneSupervisorLoop:
                 slot.state = "error"
                 slot.probe_note = note[:240]
                 slot.last_error = err_msg
-                slot.next_reprobe_mono = time.monotonic() + max(0.05, float(self._tunnel_reprobe_interval_sec))
+
+                ever_verified_same_url = slot.e2e_ever_verified_url == clean_u
+                can_attempt_heal = (
+                    exp_cur is True
+                    and not is_1027
+                    and status_code not in (401, 403, 404)
+                    and (
+                        is_do_tunnel_dead
+                        or (ever_verified_same_url and slot.e2e_consecutive_failures >= 2)
+                    )
+                )
+                if can_attempt_heal:
+                    unhealed_n = int(getattr(slot, "e2e_unhealed_reconnects", 0) or 0)
+                    # Anti-flapping bound:
+                    # - Never enters `can_attempt_heal` if `clean_u` has NEVER passed local `/healthz`
+                    #   (unless DO itself returned 503 tunnel_offline / 504 gateway_timeout).
+                    # - If `/healthz` degrades to `status_code == 0` (timeout/reset) and fresh WSS reconnects
+                    #   do not heal it (e.g., user switched local proxy rules mid-session), stop after 2 attempts.
+                    within_unhealed_cap = (
+                        (status_code == 503 and "tunnel_offline" in body_low)
+                        or (unhealed_n < (3 if status_code > 0 else 2))
+                    )
+                    base_cd = max(0.05, float(getattr(self, "_workers_heal_cooldown_sec", 15.0)))
+                    eff_cd = min(60.0, base_cd * (2 ** min(unhealed_n, 2)))
+                    if within_unhealed_cap and (
+                        slot.last_e2e_heal_mono <= 0.0 or (now_fail_mono - slot.last_e2e_heal_mono) >= eff_cd
+                    ):
+                        slot.last_e2e_heal_mono = now_fail_mono
+                        slot.e2e_unhealed_reconnects = unhealed_n + 1
+                        heal_attempt_no = slot.e2e_unhealed_reconnects
+                        trigger_heal = True
+                        heal_reason = (
+                            f"do_http_{status_code}_heal"
+                            if is_do_tunnel_dead
+                            else f"e2e_healthz_degraded_{note[:48]}"
+                        )
+
+                slot.next_reprobe_mono = now_fail_mono + (
+                    min(2.0, max(0.05, float(self._tunnel_reprobe_interval_sec)))
+                    if trigger_heal
+                    else max(0.05, float(self._tunnel_reprobe_interval_sec))
+                )
                 self._recompute_aggregated_gateway_state()
                 self._push_tray_failure_if_all_gateways_down()
                 self._write_daemon_status_locked(state_label="running", last_error=self._last_tunnel_error)
             self._log("workers_dev public /healthz check failed for %s: %s", clean_u, note, error=True)
+            if trigger_heal:
+                if self._heal_reconnect_workers_supervisor(reason=heal_reason):
+                    self._log(
+                        "workers_dev half-dead tunnel heal reconnect #%d triggered for %s (%s)",
+                        heal_attempt_no,
+                        clean_u,
+                        heal_reason,
+                    )
 
         threading.Thread(
             target=_workers_probe_worker,
@@ -2953,6 +3034,7 @@ class StandaloneSupervisorLoop:
             slot.ready_url = ""
             slot.e2e_verified_url = ""
             slot.e2e_probe_error = ""
+            slot.e2e_consecutive_failures = 0
             slot.probe_note = stopped_note
             if consec >= 3 or reason_zh:
                 slot.last_disconnect_reason_zh = reason_zh or "远程加密通道连续重连失败，正在后台持续重试。"
@@ -2966,7 +3048,7 @@ class StandaloneSupervisorLoop:
         if exp_ready is True:
             if slot.slot_id == "workers_dev" and slot.e2e_verified_url != clean_u:
                 slot.last_disconnect_reason_zh = ""
-                slot.consecutive_failures = 0
+                slot.consecutive_failures = slot.e2e_consecutive_failures
                 if slot.e2e_probe_error:
                     changed = slot.ready or (slot.last_error != slot.e2e_probe_error) or (slot.state != "error")
                     slot.ready = False
@@ -2987,11 +3069,14 @@ class StandaloneSupervisorLoop:
             slot.ready = True
             slot.ready_url = clean_u
             slot.state = "ready"
-            slot.probe_note = ""
+            if not (slot.slot_id == "workers_dev" and slot.e2e_consecutive_failures > 0):
+                slot.probe_note = ""
             slot.last_error = ""
             slot.e2e_probe_error = ""
             slot.last_disconnect_reason_zh = ""
-            slot.consecutive_failures = 0
+            slot.consecutive_failures = (
+                slot.e2e_consecutive_failures if slot.slot_id == "workers_dev" else 0
+            )
             if changed:
                 hot_refresh_public_url(
                     self.state_root,
@@ -3005,6 +3090,7 @@ class StandaloneSupervisorLoop:
         if exp_ready is False:
             slot.e2e_verified_url = ""
             slot.e2e_probe_error = ""
+            slot.e2e_consecutive_failures = 0
             eff_err_txt = reason_zh or w_err
             if consec >= 3 and not eff_err_txt:
                 eff_err_txt = "远程加密通道连续重连失败，正在后台持续重试。"
@@ -3213,6 +3299,27 @@ class StandaloneSupervisorLoop:
                 stop_fn()
         except Exception:
             pass
+
+    def _heal_reconnect_workers_supervisor(self, *, reason: str = "e2e_healthz_heal") -> bool:
+        w_sup = self._workers_supervisor
+        if w_sup is None:
+            return False
+        req_fn = getattr(w_sup, "request_reconnect", None)
+        if callable(req_fn):
+            try:
+                if bool(req_fn(reason=reason)):
+                    return True
+            except TypeError:
+                try:
+                    if bool(req_fn(reason)):
+                        return True
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        self._stop_workers_supervisor()
+        self._workers_retry_not_before = 0.0
+        return True
 
     def _stop_vps_wss_supervisor(self) -> None:
         if self._vps_wss_supervisor is None:
@@ -4030,7 +4137,11 @@ class StandaloneSupervisorLoop:
                 slot.ready = False
                 slot.ready_url = ""
                 slot.e2e_verified_url = ""
+                slot.e2e_ever_verified_url = ""
                 slot.e2e_probe_error = ""
+                slot.e2e_consecutive_failures = 0
+                slot.e2e_unhealed_reconnects = 0
+                slot.last_e2e_heal_mono = 0.0
                 slot.probing_url = ""
                 slot.next_reprobe_mono = 0.0
             slot.public_url = gw_url
@@ -4046,19 +4157,23 @@ class StandaloneSupervisorLoop:
             try:
                 def _on_workers_state(*cb_args: Any, **cb_kwargs: Any) -> None:
                     _ = (cb_args, cb_kwargs)
-                    if slot.enabled and self._workers_supervisor is not None:
-                        self._sync_slot_wss_readiness(
-                            slot,
-                            self._workers_supervisor,
-                            tunnel_mode="workers_dev",
-                            stopped_note="workers_relay_stopped",
-                        )
-                        exp_cb, _ = self._read_relay_explicit_ready(self._workers_supervisor)
-                        if exp_cb is True and slot.e2e_verified_url != gw_url:
-                            self._verify_workers_public_healthz_async(slot, gw_url, recheck_existing=False)
-                        self._recompute_aggregated_gateway_state()
-                        self._push_tray_failure_if_all_gateways_down()
-                        self._write_daemon_status(state_label="running", last_error=self._last_tunnel_error)
+                    should_probe = False
+                    with self._status_io_lock:
+                        if slot.enabled and self._workers_supervisor is not None:
+                            self._sync_slot_wss_readiness(
+                                slot,
+                                self._workers_supervisor,
+                                tunnel_mode="workers_dev",
+                                stopped_note="workers_relay_stopped",
+                            )
+                            exp_cb, _ = self._read_relay_explicit_ready(self._workers_supervisor)
+                            if exp_cb is True and slot.e2e_verified_url != gw_url:
+                                should_probe = True
+                            self._recompute_aggregated_gateway_state()
+                            self._push_tray_failure_if_all_gateways_down()
+                            self._write_daemon_status_locked(state_label="running", last_error=self._last_tunnel_error)
+                    if should_probe:
+                        self._verify_workers_public_healthz_async(slot, gw_url, recheck_existing=False)
 
                 w_inst = _instantiate_workers_supervisor(
                     sup_cls,
@@ -4506,6 +4621,9 @@ class StandaloneSupervisorLoop:
                 self._workers_retry_not_before = 0.0
                 slot.e2e_verified_url = ""
                 slot.e2e_probe_error = ""
+                slot.e2e_consecutive_failures = 0
+                slot.e2e_unhealed_reconnects = 0
+                slot.last_e2e_heal_mono = 0.0
             elif gid == "self_hosted":
                 self._stop_cf_named_supervisor()
                 self._stop_vps_wss_supervisor()

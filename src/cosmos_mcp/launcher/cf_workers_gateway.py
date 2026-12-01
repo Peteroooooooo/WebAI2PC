@@ -46,6 +46,8 @@ CLOUDFLARE_TOKEN_TEMPLATE_URL = (
 DEFAULT_PUBLIC_GATEWAY_BASE = ""
 
 # 17-byte binary multiplexing frame protocol: [1B frame_type][16B uuid_bytes][payload_bytes]
+FRAME_APP_PING = 0x01
+FRAME_APP_PONG = 0x02
 FRAME_REQ_HEAD = 0x10
 FRAME_REQ_BODY = 0x11
 FRAME_REQ_END = 0x12
@@ -92,6 +94,8 @@ _HOP_BY_HOP_HEADERS = frozenset(
 
 WORKER_RELAY_MJS = r"""import { DurableObject } from "cloudflare:workers";
 
+const FRAME_APP_PING = 0x01;
+const FRAME_APP_PONG = 0x02;
 const FRAME_REQ_HEAD = 0x10;
 const FRAME_REQ_BODY = 0x11;
 const FRAME_REQ_END = 0x12;
@@ -676,6 +680,15 @@ export class CosmosRelayDO extends DurableObject {
     }
 
     const frameType = bytes[0];
+    if (frameType === FRAME_APP_PING) {
+      try {
+        ws.send(packFrame(FRAME_APP_PONG, bytes.subarray(1, HEADER_BYTES), bytes.subarray(HEADER_BYTES)));
+      } catch (_) {}
+      return;
+    }
+    if (frameType === FRAME_APP_PONG) {
+      return;
+    }
     const reqIdHex = bytesToHex16(bytes, 1);
     const payload = bytes.subarray(HEADER_BYTES);
     const entry = this.pendingMap.get(reqIdHex);
@@ -2823,11 +2836,17 @@ def _create_threadsafe_ws_client(
             self._abort_evt = threading.Event()
             self.idle_timeout_sec = float(idle_timeout_sec)
             self.write_timeout_sec = eff_write_timeout
-            self.last_rx_mono = time.monotonic()
+            now_init = time.monotonic()
+            self.last_rx_mono = now_init
+            self.last_app_rx_mono = now_init
+            self.app_pong_supported = False
 
         def connect(self, proxy_url: str = "") -> None:
             super().connect(proxy_url=proxy_url)
-            self.last_rx_mono = time.monotonic()
+            now_conn = time.monotonic()
+            self.last_rx_mono = now_conn
+            self.last_app_rx_mono = now_conn
+            self.app_pong_supported = False
             if self.sock is not None:
                 with contextlib.suppress(OSError):
                     self.sock.settimeout(self.write_timeout_sec)
@@ -2839,7 +2858,14 @@ def _create_threadsafe_ws_client(
                         self.sock.settimeout(self.write_timeout_sec)
                 super().send_frame(payload, opcode=opcode, fin=fin)
 
-        def _recv_exact(self, n: int) -> bytes:
+        def _recv_exact(
+            self,
+            n: int,
+            *,
+            _allow_clean_idle_timeout: bool = False,
+            **_kw: Any,
+        ) -> bytes:
+            _ = (_allow_clean_idle_timeout, _kw)
             if n == 0:
                 return b""
             if n > self.max_frame_bytes:
@@ -3028,6 +3054,8 @@ class WorkersDevRelaySupervisor:
         ping_interval_sec: float = 6.0,
         idle_timeout_sec: float = 7.5,
         write_timeout_sec: float = 5.0,
+        app_ping_interval_sec: float = 25.0,
+        app_idle_timeout_sec: float = 55.0,
         backoff_schedule: Sequence[float] = (1.0, 2.0, 5.0, 15.0),
         max_workers: int = 16,
         max_concurrent_inflight: int = MAX_CONCURRENT_INFLIGHT_REQUESTS,
@@ -3078,6 +3106,8 @@ class WorkersDevRelaySupervisor:
         self.ping_interval_sec = max(0.1, float(ping_interval_sec))
         self.idle_timeout_sec = max(0.3, float(idle_timeout_sec))
         self.write_timeout_sec = max(0.2, float(write_timeout_sec))
+        self.app_ping_interval_sec = max(0.0, float(app_ping_interval_sec))
+        self.app_idle_timeout_sec = max(0.0, float(app_idle_timeout_sec))
         self.backoff_schedule = tuple(float(x) for x in backoff_schedule) or (1.0, 2.0, 5.0, 15.0)
         self.max_workers = max(2, int(max_workers))
         self.max_concurrent_inflight = max(1, int(max_concurrent_inflight))
@@ -3092,6 +3122,7 @@ class WorkersDevRelaySupervisor:
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._connected_event = threading.Event()
         self._immediate_reconnect_event = threading.Event()
         self._ws: Optional[Any] = None
@@ -3147,6 +3178,7 @@ class WorkersDevRelaySupervisor:
             if self._thread is not None and self._thread.is_alive():
                 return self.public_url
             self._stop_event.clear()
+            self._wake_event.clear()
             self._connected_event.clear()
             self._immediate_reconnect_event.clear()
             self._executor = ThreadPoolExecutor(
@@ -3164,9 +3196,26 @@ class WorkersDevRelaySupervisor:
             self._connected_event.wait(timeout=eff_wait)
         return self.public_url
 
+    def request_reconnect(self, reason: str = "healthz_heal_reconnect") -> bool:
+        """Abort active WSS transport and trigger immediate fresh reconnect without tearing down supervisor."""
+        clean_reason = (reason or "healthz_heal_reconnect").strip() or "healthz_heal_reconnect"
+        with self._lock:
+            th = self._thread
+            if th is None or not th.is_alive() or self._stop_event.is_set():
+                return False
+            ws = self._ws
+            self._last_error = clean_reason
+            self._immediate_reconnect_event.set()
+            self._wake_event.set()
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                ws.force_abort()
+        return True
+
     def stop(self, timeout_sec: float = 5.0) -> None:
         self._stop_event.set()
         self._immediate_reconnect_event.set()
+        self._wake_event.set()
         with self._lock:
             ws = self._ws
             self._ws = None
@@ -3295,6 +3344,7 @@ class WorkersDevRelaySupervisor:
            forcing immediate reconnect.
         """
         last_ping = time.monotonic()
+        last_app_ping = last_ping
         prev_mono = last_ping
         prev_wall = time.time()
         prev_proxy = (
@@ -3304,7 +3354,8 @@ class WorkersDevRelaySupervisor:
         )
         watch_ip = self._custom_egress_probe or not self._ws_host.startswith("127.")
         prev_ip = self._egress_ip_probe() if watch_ip else ""
-        tick = min(self.route_watch_interval_sec, self.ping_interval_sec / 2.0, 1.0)
+        app_tick_cap = (self.app_ping_interval_sec / 2.0) if self.app_ping_interval_sec > 0 else 1.0
+        tick = max(0.02, min(self.route_watch_interval_sec, self.ping_interval_sec / 2.0, app_tick_cap, 1.0))
 
         while not conn_stop.wait(timeout=tick) and not self._stop_event.is_set():
             if ws.closed:
@@ -3355,14 +3406,24 @@ class WorkersDevRelaySupervisor:
             # Sweep half-open streams exceeding 60s inactivity so orphaned fragments cannot pin RAM
             self._sweep_stale_half_open_requests(now_mono)
 
-            # Enforce 45s dead-connection timeout
+            # Enforce protocol-level dead-connection timeout
             if (now_mono - ws.last_rx_mono) >= self.idle_timeout_sec:
                 with self._lock:
                     self._last_error = f"idle_timeout_{self.idle_timeout_sec}s"
                 ws.force_abort()
                 return
 
-            # Send protocol-level Ping (opcode 0x9) every 25.0s
+            # Enforce in-band DO data-plane timeout once remote Worker has proven FRAME_APP_PONG support
+            if self.app_idle_timeout_sec > 0 and bool(getattr(ws, "app_pong_supported", False)):
+                last_app_rx = float(getattr(ws, "last_app_rx_mono", ws.last_rx_mono))
+                if (now_mono - last_app_rx) >= self.app_idle_timeout_sec:
+                    with self._lock:
+                        self._last_error = f"app_idle_timeout_{self.app_idle_timeout_sec}s"
+                    self._immediate_reconnect_event.set()
+                    ws.force_abort()
+                    return
+
+            # Send protocol-level Ping (opcode 0x9)
             if (now_mono - last_ping) >= self.ping_interval_sec:
                 try:
                     ws.send_frame(struct.pack("!Q", int(now_mono * 1000)), opcode=0x9)
@@ -3370,6 +3431,22 @@ class WorkersDevRelaySupervisor:
                 except Exception as exc:
                     with self._lock:
                         self._last_error = f"ping_send_failed:{exc}"
+                    ws.force_abort()
+                    return
+
+            # Send application-level binary Ping (FRAME_APP_PING, opcode 0x2) to traverse & verify DO
+            if self.app_ping_interval_sec > 0 and (now_mono - last_app_ping) >= self.app_ping_interval_sec:
+                try:
+                    app_ping_frame = pack_tunnel_frame(
+                        FRAME_APP_PING,
+                        os.urandom(16),
+                        struct.pack("!Q", int(now_mono * 1000)),
+                    )
+                    ws.send_frame(app_ping_frame, opcode=0x2)
+                    last_app_ping = now_mono
+                except Exception as exc:
+                    with self._lock:
+                        self._last_error = f"app_ping_send_failed:{exc}"
                     ws.force_abort()
                     return
 
@@ -3703,6 +3780,18 @@ class WorkersDevRelaySupervisor:
             return
         ftype, req_id, payload = unpack_tunnel_frame(raw_msg)
         now_m = time.monotonic()
+        with self._lock:
+            cur_ws = self._ws
+            if cur_ws is not None:
+                cur_ws.last_app_rx_mono = now_m
+                if ftype == FRAME_APP_PONG:
+                    cur_ws.app_pong_supported = True
+
+        if ftype == FRAME_APP_PONG:
+            return
+        if ftype == FRAME_APP_PING:
+            self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_APP_PONG, req_id, payload))
+            return
 
         if ftype == FRAME_REQ_HEAD:
             self._sweep_stale_half_open_requests(now_m)
@@ -3847,8 +3936,14 @@ class WorkersDevRelaySupervisor:
             connected_at = 0.0
 
             try:
+                if not self._stop_event.is_set():
+                    self._wake_event.clear()
                 ws = self._connect_once()
                 connected_at = time.monotonic()
+                if not hasattr(ws, "last_app_rx_mono"):
+                    ws.last_app_rx_mono = connected_at
+                if not hasattr(ws, "app_pong_supported"):
+                    ws.app_pong_supported = False
                 with self._lock:
                     if ever_connected:
                         self.reconnect_count += 1
@@ -3926,7 +4021,7 @@ class WorkersDevRelaySupervisor:
             if self._immediate_reconnect_event.is_set():
                 self._immediate_reconnect_event.clear()
                 backoff_idx = 0
-                # Hotspot / wake switchover: brief 0.15s yield so OS routing table settles, well under 1.5s budget
+                # Hotspot / wake / heal switchover: brief 0.15s yield so OS routing table settles, well under 1.5s budget
                 self._stop_event.wait(0.15)
                 continue
 
@@ -3935,12 +4030,17 @@ class WorkersDevRelaySupervisor:
 
             delay = self.backoff_schedule[min(backoff_idx, len(self.backoff_schedule) - 1)]
             backoff_idx = min(backoff_idx + 1, len(self.backoff_schedule) - 1)
-            self._stop_event.wait(delay)
+            self._wake_event.wait(delay)
+            if self._immediate_reconnect_event.is_set() and not self._stop_event.is_set():
+                self._immediate_reconnect_event.clear()
+                backoff_idx = 0
 
 
 __all__ = [
     "CLOUDFLARE_TOKEN_TEMPLATE_URL",
     "DEFAULT_PUBLIC_GATEWAY_BASE",
+    "FRAME_APP_PING",
+    "FRAME_APP_PONG",
     "FRAME_HEADER_LEN",
     "FRAME_REQ_BODY",
     "FRAME_REQ_CANCEL",
