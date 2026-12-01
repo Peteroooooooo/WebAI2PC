@@ -2,11 +2,20 @@
 
 本项目遵循语义化版本号（Semantic Versioning）规范。
 
-## [1.2.2] - 2026-11-30
+## [1.2.2] - 2026-12-01
 
-围绕 `think + blackboard` 慢思考工作台与六维跨会话协同策略、原生多模态处理与双宿主线协议适配、`project_rules_mode` 三态项目规范（默认 `hint`）与无状态 `ctx_rev` 跨窗口去重、网页版 ChatGPT `Work` 模式 `403` 自动降级私有 `ChatGPT Sites`、连接配对单一真源与 `/consent` 双端防死胡同、合盖唤醒与慢网隧道自愈以及 `U+200C`/UTF-8/沙箱安全加固完成升级收口。
+围绕可配置会话持久 ID（含 `required_fast` 首调零等待直通发号）与会话级目录锁定引擎（`write_fence` / `full_jail` / `new_session_permission="readonly"`）、`think + blackboard` 慢思考工作台与六维跨会话协同策略、`workers.dev` 应用层双向心跳与防风暴重连自愈、原生多模态处理与双宿主线协议适配、`project_rules_mode` 三态项目规范与无状态 `ctx_rev` 跨窗口去重、连接配对单一真源与 `/consent` 双端防死胡同以及中英双语文档体系（`README.md` / `README_CN.md` / `COMPATIBILITY.md` / 英文专题教程）完成升级收口。
 
 ### 新增与升级功能（Added & Changed）
+- **可配置持久会话 ID 握手（`auto` / `nudge` / `required_fast` / `strict`）与会话级目录锁定（`sid-xxxxxx`）**：
+  - `core/mindboard.py`、`core/guard.py`、`core/proc.py` 与 `protocol/` 联动实现四档 `session_id_policy`：默认 `auto` 零打扰兼容；`nudge` 首次写调用温和提示；`required_fast` 在新对话首调传 `caller="new"`（或留空）时零等待当场签发持久令牌 `sid-xxxxxx`、立即执行本次调用并在普通 JSON 与多模态 `content[0]` 顶部注入 `assigned_session_id` / `session_id` / `_session_notice`（省去额外握手重试往返，同时拒绝伪造/占位词）；`strict` 对全量读写与执行工具强制两步握手核验。开启 `required_fast` 或 `strict` 时动态将 `caller` 修饰为各工具首个必填参数并通过 `notifications/tools/list_changed` 实时推送。
+  - 新增请求级 `session_confinement_scope` 与 SQLite 持久化会话安全画像，支持在不突破全局工作目录交集底线的前提下按会话独立配置 `write_fence`（读放开·写锁死锁定子目录，硬拦截 `.git/hooks` 与 `.git/config` 篡改）、`full_jail`（读写与默认 `cwd` 全锁死锁定目录）、`max_tier="readonly"`、`allow_native_shell=False` 及 `new_session_permission="readonly"`（防换号越狱），并为受限 Python 子进程局部注入 `sys.addaudithook` 运行时路径围栏。
+  - `Cosmos Studio` 新增四档会话 ID 策略切换、「新领号会话默认锁为只读」开关、工作目录行旁一键「复制预锁会话词」（`POST /api/studio/mindboard/session_lock` `action="mint_preset"`）以及活跃会话雷达实时目录锁/备注名/原生 Shell 管控栏。
+- **`workers.dev` 专属网关应用层双向心跳与防风暴自动重连自愈**：
+  - `launcher/cf_workers_gateway.py` 与 `CosmosRelayDO` 新增 17 字节二进制应用层双向心跳帧（`FRAME_APP_PING` / `FRAME_APP_PONG`，静默向后兼容存量已部署 Worker），使保活探测真实穿透 Durable Object 数据面而非仅停留在边缘自动 Pong，并支持 `<500ms` 原位 `request_reconnect()`。
+  - `launcher/daemon.py` 将 `workers_dev` 端到端 `/healthz` 巡检收敛至 `45s`，隔离 WSS 握手状态重置与端到端连续失败计数，仅在 DO 明确返回 `503 tunnel_offline` / `504 gateway_timeout` 或此前已就绪通道连续退化时触发有界重连（未恢复超时重连严格封顶 `<=2` 次，避免分流代理抖动引发重连风暴）。
+- **中英双语主文档体系、`COMPATIBILITY.md` 实测矩阵、GEO 结构化 `FAQ` 与英文场景专题指南**：
+  - 重构英文主入口 `README.md`（同步镜像 `README_EN.md`）与完整简体中文主入口 `README_CN.md`，补齐首行 `# H1` 标题、全仓图片语义化 `alt`、官方账号资格对齐说明及结构化 `FAQ`；新增 `COMPATIBILITY.md`（覆盖 7 类宿主/账号档位、三大桌面系统与 6 矩阵 CI、16 核心工具与 Office/多模态保真边界、5 种加密通道），并在 `docs/en/` 新增 5 篇面向 Gemini Web 连 Windows、ChatGPT 本地文件与 Office 修订、自托管 OAuth 2.1 远程 MCP、目录围栏安全架构及对比 CLI Agent 的独立专题指南，同步扩充 `pyproject.toml` 与 `server.json` 检索元数据。
 - **`think + blackboard` 慢思考工作台、六维可配策略与 Studio 三档预设 / 活跃会话雷达**：
   - 新增纯标准库 `core/mindboard.py`（SQLite WAL 落盘、责任域历史锚定与 `expected_rev` 乐观并发控制）及六维可热更新 `mindboard_policy`（`mode`、`isolation`、`session_id_policy`、`instructions_mode`、`piggyback_mode`、`scope_guard` 及 `max_piggyback_chars`、`readonly_allow_post`）：默认 `solo` 模式保持精确 16 项核心工具（暴露 `think`，`workspace_memory` 保持 100% 兼容别名可调），切换 `collab` 模式动态暴露 `think + blackboard` 共 17 项工具并自动推送 `notifications/tools/list_changed`，`off` 模式纯净隐藏相关工具与 `session_id` 参数；支持文本与多模态响应首块自动捎带未读定向消息（`_incoming_messages`）与公开黑板提醒（`_blackboard_bell`）。
   - `Cosmos Studio`「工具与扩展」面板新增「思考工作台与跨会话协同」卡片（含「关闭 / 单人慢思考 / 多会话协同」三档联动预设、高级六维策略折叠栏、近期活跃会话雷达及人工定向批注 / 一键解锁责任域操作，完整覆盖中英双语切换）。

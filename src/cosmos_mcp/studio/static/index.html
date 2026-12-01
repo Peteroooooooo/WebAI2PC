@@ -1616,12 +1616,21 @@
                     <div class="mindboard-fold-body">
                       <div class="mb-policy-row">
                         <div class="mb-policy-label">会话 ID 注入策略</div>
-                        <div class="rules-mode-seg mb-policy-seg" id="mindboard-session-id-policy-group" role="radiogroup" aria-label="会话 ID 注入策略">
-                          <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mb-field="session_id_policy" data-mb-val="auto">自动兜底</button>
-                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="nudge">软引导建议 ID</button>
-                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="strict">写操作强制要求显式 ID</button>
+                        <div class="rules-mode-seg mb-policy-seg mb-policy-seg-4" id="mindboard-session-id-policy-group" role="radiogroup" aria-label="会话 ID 注入策略">
+                          <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-mb-field="session_id_policy" data-mb-val="auto">自动兜底（默认）</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="nudge">软引导建议</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="required_fast">强制持久 ID · 首调直通</button>
+                          <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-mb-field="session_id_policy" data-mb-val="strict">强制持久 ID · 严格握手</button>
                         </div>
                       </div>
+
+                      <label class="mb-switch-row" id="mindboard-new-session-perm-box">
+                        <div class="setting-row-text">
+                          <div class="mb-policy-label">新领号会话默认只读（防换号越界写）</div>
+                          <div class="setting-row-sub">开启后新签发的会话默认仅限只读浏览，需在下方会话雷达中手动放开或绑定目录后才可写入与运行</div>
+                        </div>
+                        <input type="checkbox" class="apple-switch" id="chk-mindboard-new-session-readonly">
+                      </label>
 
                       <div class="mb-policy-row">
                         <div class="mb-policy-label">黑板隔离范围</div>

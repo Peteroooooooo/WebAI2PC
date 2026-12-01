@@ -336,12 +336,18 @@ class _SkillPolicyProxy:
 def _ensure_target_in_schema(raw_schema: Dict[str, Any]) -> Dict[str, Any]:
     schema = dict(raw_schema or {"type": "object", "properties": {}})
     props = dict(schema.get("properties") or {})
+    changed = False
     if "target" not in props:
         props["target"] = _prop(
             "string",
             "Target node ('auto' routes by path, or 'local'/'server'/PC alias)",
             default="auto",
         )
+        changed = True
+    if "caller" not in props:
+        props["caller"] = _prop("string", "Session caller tag", default="")
+        changed = True
+    if changed:
         schema["properties"] = props
     return schema
 
@@ -1352,7 +1358,14 @@ def build_core_tools(
             }
         pol = _effective_policy()
         mb_pol = pol.get("mindboard_policy") if isinstance(pol.get("mindboard_policy"), dict) else DEFAULT_PUBLIC_MINDBOARD_POLICY
-        eff_sid = session_id if (session_id and str(session_id).strip() != "") else (caller or "new")
+        clean_sid_in = str(session_id or "").strip()
+        clean_cal_in = str(caller or "").strip()
+        if clean_sid_in and clean_sid_in.lower() != "new":
+            eff_sid = clean_sid_in
+        elif clean_cal_in and clean_cal_in.lower() != "new":
+            eff_sid = clean_cal_in
+        else:
+            eff_sid = clean_sid_in or clean_cal_in or "new"
         ws_root = pol.get("workspace") or (str(g.workspace_roots[0]) if g.workspace_roots else None)
         st_root = pol.get("state_root") or str(g.effective_state_root())
         think_kw: Dict[str, Any] = {
@@ -1448,9 +1461,10 @@ def build_core_tools(
                 "error": "cosmos_mcp.core.mindboard is not available.",
             }
         mb_pol = pol.get("mindboard_policy") if isinstance(pol.get("mindboard_policy"), dict) else DEFAULT_PUBLIC_MINDBOARD_POLICY
+        eff_bb_sid = str(session_id or caller or "").strip()
         bb_kw: Dict[str, Any] = {
             "action": eff_act or "inspect_board",
-            "session_id": session_id,
+            "session_id": eff_bb_sid,
             "target_id": target_id,
             "content": content,
             "to_ids": to_ids,

@@ -103,23 +103,33 @@ except Exception:
 
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATIONS: Tuple[str, ...] = ("per_workspace", "global")
-MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "strict")
+MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "required_fast", "strict")
+MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
 MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
 MINDBOARD_PIGGYBACK_MODES: Tuple[str, ...] = ("all_tools", "mindboard_only", "off")
 MINDBOARD_SCOPE_GUARDS: Tuple[str, ...] = ("record_only", "lock_initial")
 MINDBOARD_MIN_PIGGYBACK_CHARS: int = 256
 MINDBOARD_MAX_PIGGYBACK_CHARS: int = 32000
 
+_CORE_HAS_NEW_SESS_PERM: bool = "new_session_permission" in dict(
+    getattr(_core_cfg, "DEFAULT_MINDBOARD_POLICY", {}) or {}
+)
+
 DEFAULT_MINDBOARD_POLICY: Dict[str, Any] = {
     "mode": "solo",
     "isolation": "per_workspace",
     "session_id_policy": "auto",
+    **({"new_session_permission": "inherit"} if _CORE_HAS_NEW_SESS_PERM else {}),
     "instructions_mode": "on_demand",
     "piggyback_mode": "all_tools",
     "max_piggyback_chars": 4000,
     "readonly_allow_post": True,
     "scope_guard": "record_only",
 }
+
+ALLOWED_MINDBOARD_POLICY_KEYS: Tuple[str, ...] = tuple(
+    dict.fromkeys([*DEFAULT_MINDBOARD_POLICY.keys(), "new_session_permission"])
+)
 
 from cosmos_mcp.launcher import cf_workers_gateway as cfgw
 from cosmos_mcp.launcher import updater as _updater_mod
@@ -144,6 +154,14 @@ from cosmos_mcp.launcher.tunnels import (
 )
 from cosmos_mcp.packs import close_all_browser_sessions
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher
+from cosmos_mcp.protocol.ergonomics import (
+    VALID_SESSION_LOCK_MODES,
+    VALID_SESSION_MAX_TIERS,
+    compat_list_session_security_profiles,
+    compat_mint_and_register_session,
+    compat_update_session_lock_policy,
+    is_dirty_session_placeholder,
+)
 from cosmos_mcp.protocol.skill_renderer import render_skill_markdown
 
 CLOUDFLARE_TOKEN_TEMPLATE_URL: str = str(
@@ -2054,7 +2072,7 @@ def _normalize_mindboard_policy(
         return out
 
     if strict:
-        unknown_keys = [str(k) for k in raw.keys() if str(k) not in DEFAULT_MINDBOARD_POLICY]
+        unknown_keys = [str(k) for k in raw.keys() if str(k) not in ALLOWED_MINDBOARD_POLICY_KEYS]
         if unknown_keys:
             raise ValueError(f"未知的思考工作台策略字段：{', '.join(unknown_keys)}")
 
@@ -2075,6 +2093,22 @@ def _normalize_mindboard_policy(
                 out[key] = cand
             elif strict:
                 raise ValueError(f"非法的 {key} 取值 `{raw[key]}`（可选值：{', '.join(allowed)}）。")
+
+    if "new_session_permission" in raw and raw["new_session_permission"] is not None:
+        raw_nsp = raw["new_session_permission"]
+        if isinstance(raw_nsp, bool):
+            if strict:
+                raise ValueError(
+                    f"非法的 new_session_permission 取值 `{raw_nsp}`（可选值：{', '.join(MINDBOARD_NEW_SESSION_PERMISSIONS)}）。"
+                )
+        else:
+            cand_nsp = str(raw_nsp).strip().lower()
+            if cand_nsp in MINDBOARD_NEW_SESSION_PERMISSIONS:
+                out["new_session_permission"] = cand_nsp
+            elif strict:
+                raise ValueError(
+                    f"非法的 new_session_permission 取值 `{raw_nsp}`（可选值：{', '.join(MINDBOARD_NEW_SESSION_PERMISSIONS)}）。"
+                )
 
     if "max_piggyback_chars" in raw and raw["max_piggyback_chars"] is not None:
         raw_chars = raw["max_piggyback_chars"]
@@ -2145,6 +2179,10 @@ def _get_effective_mindboard_policy(
     policy: LiveRuntimePolicy,
     extra_cfg: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
+    studio_ov = getattr(policy, "_studio_mb_override", None)
+    if isinstance(studio_ov, Mapping):
+        return _normalize_mindboard_policy(studio_ov, strict=False)
+
     if not _policy_has_native_mindboard_support(policy):
         cfg_p = getattr(policy, "cfg_path", None)
         if cfg_p is None and getattr(policy, "state_root", None) is not None:
@@ -2168,11 +2206,20 @@ def _get_effective_mindboard_policy(
             except Exception:
                 pass
 
+    src_disk = extra_cfg if isinstance(extra_cfg, Mapping) else _read_saved_extra_cfg(policy)
+    disk_mb_doc = src_disk.get("mindboard_policy") if isinstance(src_disk, Mapping) else None
     raw_pol = getattr(policy, "mindboard_policy", None)
     if isinstance(raw_pol, Mapping):
-        return _normalize_mindboard_policy(raw_pol, strict=False)
-    if isinstance(extra_cfg, Mapping) and isinstance(extra_cfg.get("mindboard_policy"), Mapping):
-        return _normalize_mindboard_policy(extra_cfg.get("mindboard_policy"), strict=False)
+        merged_pol = dict(raw_pol)
+        if isinstance(disk_mb_doc, Mapping):
+            core_sids = tuple(getattr(_core_cfg, "MINDBOARD_SESSION_ID_POLICIES", ()))
+            if "required_fast" not in core_sids and str(disk_mb_doc.get("session_id_policy") or "").strip().lower() == "required_fast":
+                merged_pol["session_id_policy"] = "required_fast"
+            if not _CORE_HAS_NEW_SESS_PERM and "new_session_permission" in disk_mb_doc:
+                merged_pol["new_session_permission"] = disk_mb_doc["new_session_permission"]
+        return _normalize_mindboard_policy(merged_pol, strict=False)
+    if isinstance(disk_mb_doc, Mapping):
+        return _normalize_mindboard_policy(disk_mb_doc, strict=False)
     return dict(DEFAULT_MINDBOARD_POLICY)
 
 
@@ -2184,6 +2231,28 @@ def _save_mindboard_policy(policy: LiveRuntimePolicy, patch_doc: Mapping[str, An
         strict=True,
         apply_collab_linkage=True,
     )
+    core_sids = tuple(getattr(_core_cfg, "MINDBOARD_SESSION_ID_POLICIES", ()))
+    needs_compat_override = (
+        (next_mb.get("session_id_policy") == "required_fast" and "required_fast" not in core_sids)
+        or ("new_session_permission" in next_mb and not _CORE_HAS_NEW_SESS_PERM)
+    )
+
+    if needs_compat_override:
+        core_safe_mb = {k: v for k, v in next_mb.items() if k != "new_session_permission"}
+        if core_safe_mb.get("session_id_policy") == "required_fast" and "required_fast" not in core_sids:
+            core_safe_mb["session_id_policy"] = "strict"
+        setattr(policy, "_studio_mb_override", dict(next_mb))
+        try:
+            upd_fn_c = getattr(policy, "update_mindboard_policy", None)
+            if callable(upd_fn_c):
+                upd_fn_c(dict(core_safe_mb))
+            policy.persist_changes(extra_patch={"mindboard_policy": dict(next_mb)})
+        except BaseException:
+            setattr(policy, "_studio_mb_override", None)
+            raise
+        return dict(next_mb)
+
+    setattr(policy, "_studio_mb_override", None)
     upd_fn = getattr(policy, "update_mindboard_policy", None)
     if callable(upd_fn):
         try:
@@ -2218,7 +2287,17 @@ def _save_mindboard_policy(policy: LiveRuntimePolicy, patch_doc: Mapping[str, An
     return dict(next_mb)
 
 
-def _format_mindboard_policy_toast(patch_doc: Mapping[str, Any], saved_mb: Mapping[str, Any]) -> str:
+def _format_mindboard_policy_toast(
+    patch_doc: Mapping[str, Any],
+    saved_mb: Mapping[str, Any],
+    prev_mb: Optional[Mapping[str, Any]] = None,
+) -> str:
+    if prev_mb is not None and "session_id_policy" in patch_doc:
+        forced_vals = {"required_fast", "strict"}
+        prev_forced = str(prev_mb.get("session_id_policy") or "auto").strip().lower() in forced_vals
+        next_forced = str(saved_mb.get("session_id_policy") or "auto").strip().lower() in forced_vals
+        if prev_forced != next_forced:
+            return "已更新会话 ID 策略；若连接器已绑定，建议在 Gemini / ChatGPT 连接器页点一次刷新/同步工具使必填参数立即生效"
     if set(patch_doc.keys()) <= {"mode", "session_id_policy", "instructions_mode"} and "mode" in patch_doc:
         m = str(saved_mb.get("mode") or "solo")
         if m == "off":
@@ -2291,6 +2370,83 @@ def _resolve_mindboard_db_for_studio(
     return base_dir / f"ws_{ws_hash}.sqlite3"
 
 
+def _merge_session_security_into_overview_sessions(
+    policy: LiveRuntimePolicy,
+    base_sessions: Sequence[Mapping[str, Any]],
+    *,
+    cap_s: int = 30,
+    isolation: str = "per_workspace",
+) -> List[Dict[str, Any]]:
+    sec_list = compat_list_session_security_profiles(
+        policy.state_root,
+        guard=policy.guard,
+        isolation=isolation,
+        workspace_root=getattr(policy, "primary_workspace", None),
+    )
+    sec_by_id: Dict[str, Dict[str, Any]] = {
+        str(p.get("session_id") or "").strip(): dict(p)
+        for p in sec_list
+        if isinstance(p, Mapping) and str(p.get("session_id") or "").strip()
+    }
+    merged_out: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for raw_s in base_sessions:
+        s_doc = dict(raw_s)
+        sid = str(s_doc.get("session_id") or s_doc.get("id") or s_doc.get("caller") or "").strip()
+        if sid:
+            seen_ids.add(sid)
+        prof = sec_by_id.get(sid) or {}
+        s_doc["issued_by"] = str(prof.get("issued_by") or s_doc.get("issued_by") or "mindboard")
+        s_doc["custom_label"] = str(prof.get("custom_label") if prof.get("custom_label") is not None else (s_doc.get("custom_label") or ""))
+        s_doc["default_cwd"] = str(prof.get("default_cwd") if prof.get("default_cwd") is not None else (s_doc.get("default_cwd") or ""))
+        s_doc["locked_roots"] = list(prof.get("locked_roots") if prof.get("locked_roots") is not None else (s_doc.get("locked_roots") or []))
+        s_doc["lock_mode"] = str(prof.get("lock_mode") or s_doc.get("lock_mode") or "unlocked")
+        s_doc["max_tier"] = str(prof.get("max_tier") or s_doc.get("max_tier") or "inherit")
+        s_doc["allow_native_shell"] = bool(
+            prof["allow_native_shell"]
+            if "allow_native_shell" in prof
+            else s_doc.get("allow_native_shell", True)
+        )
+        s_doc["last_tool"] = str(prof.get("last_tool") or s_doc.get("last_tool") or "")
+        s_doc["last_target_path"] = str(prof.get("last_target_path") or s_doc.get("last_target_path") or "")
+        if prof.get("updated_at") and float(prof.get("updated_at") or 0.0) > float(s_doc.get("updated_at") or 0.0):
+            s_doc["updated_at"] = prof["updated_at"]
+        merged_out.append(s_doc)
+
+    for sid, prof in sec_by_id.items():
+        if sid in seen_ids:
+            continue
+        issued = str(prof.get("issued_by") or "server_minted")
+        lbl = str(prof.get("custom_label") or "").strip()
+        roots = list(prof.get("locked_roots") or [])
+        def_cwd = str(prof.get("default_cwd") or (roots[0] if roots else "") or "")
+        merged_out.append(
+            {
+                "session_id": sid,
+                "title": lbl or ("人工预锁会话" if issued == "human_preset" else "已领号会话"),
+                "initial_scope": def_cwd,
+                "current_scope": def_cwd,
+                "status": "active",
+                "open_questions_count": 0,
+                "issued_by": issued,
+                "custom_label": lbl,
+                "default_cwd": def_cwd,
+                "locked_roots": roots,
+                "lock_mode": str(prof.get("lock_mode") or "unlocked"),
+                "max_tier": str(prof.get("max_tier") or "inherit"),
+                "allow_native_shell": bool(prof.get("allow_native_shell", True)),
+                "last_tool": str(prof.get("last_tool") or ""),
+                "last_target_path": str(prof.get("last_target_path") or ""),
+                "created_at": prof.get("created_at") or round(time.time(), 3),
+                "updated_at": prof.get("updated_at") or round(time.time(), 3),
+            }
+        )
+
+    merged_out.sort(key=lambda d: float(d.get("updated_at") or d.get("created_at") or 0.0), reverse=True)
+    return merged_out[:cap_s]
+
+
 def _collect_mindboard_overview(
     policy: LiveRuntimePolicy,
     mb_pol: Mapping[str, Any],
@@ -2301,6 +2457,7 @@ def _collect_mindboard_overview(
 ) -> Dict[str, Any]:
     cap_s = max(1, min(100, int(max_sessions or 30)))
     cap_m = max(1, min(100, int(max_messages or 30)))
+    ws_roots_strs = [str(p) for p in getattr(policy, "workspace_roots", ()) or ()]
     mb_mod = _resolve_mindboard_module()
     if mb_mod is not None:
         exp_fn = getattr(mb_mod, "export_mindboard_snapshot", None)
@@ -2313,7 +2470,12 @@ def _collect_mindboard_overview(
                 max_messages=cap_m,
             )
             if isinstance(raw_snap, Mapping):
-                sessions_list = list(raw_snap.get("sessions") or [])[:cap_s]
+                sessions_list = _merge_session_security_into_overview_sessions(
+                    policy,
+                    list(raw_snap.get("sessions") or []),
+                    cap_s=cap_s,
+                    isolation=str(mb_pol.get("isolation") or "per_workspace"),
+                )
                 raw_msgs = (
                     raw_snap.get("messages")
                     if raw_snap.get("messages") is not None
@@ -2331,6 +2493,7 @@ def _collect_mindboard_overview(
                     "backend_available": True,
                     "isolation": str(mb_pol.get("isolation") or "per_workspace"),
                     "mindboard_policy": dict(mb_pol),
+                    "workspace_roots": ws_roots_strs,
                     "sessions": sessions_list,
                     "messages": messages_list,
                     "public_posts": public_posts_list,
@@ -2338,13 +2501,19 @@ def _collect_mindboard_overview(
 
     scope_key = _resolve_mindboard_scope_key(policy, mb_pol)
     slot = (fallback_store or {}).get(scope_key) or {}
-    fb_sessions = list(slot.get("sessions") or [])[:cap_s]
+    fb_sessions = _merge_session_security_into_overview_sessions(
+        policy,
+        list(slot.get("sessions") or []),
+        cap_s=cap_s,
+        isolation=str(mb_pol.get("isolation") or "per_workspace"),
+    )
     fb_messages = list(slot.get("messages") or [])[:cap_m]
     return {
         "ok": True,
         "backend_available": False,
         "isolation": str(mb_pol.get("isolation") or "per_workspace"),
         "mindboard_policy": dict(mb_pol),
+        "workspace_roots": ws_roots_strs,
         "sessions": fb_sessions,
         "messages": fb_messages,
         "public_posts": list(fb_messages),
@@ -5533,8 +5702,9 @@ def mount_standalone_status_ui(
                 raw_mb_in = data.get("mindboard_policy")
                 if not isinstance(raw_mb_in, Mapping):
                     raise ValueError("mindboard_policy 必须是 JSON 对象。")
+                prev_mb_in = _get_effective_mindboard_policy(policy)
                 saved_mb = _save_mindboard_policy(policy, raw_mb_in)
-                messages.append(_format_mindboard_policy_toast(raw_mb_in, saved_mb))
+                messages.append(_format_mindboard_policy_toast(raw_mb_in, saved_mb, prev_mb=prev_mb_in))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -5606,7 +5776,7 @@ def mount_standalone_status_ui(
             extra_unknown = [
                 str(k)
                 for k in data.keys()
-                if str(k) not in DEFAULT_MINDBOARD_POLICY and str(k) not in auth_meta_keys
+                if str(k) not in ALLOWED_MINDBOARD_POLICY_KEYS and str(k) not in auth_meta_keys
             ]
             if extra_unknown:
                 return JSONResponse(
@@ -5614,7 +5784,7 @@ def mount_standalone_status_ui(
                     status_code=400,
                     headers={"Cache-Control": "no-store"},
                 )
-            patch_doc = {str(k): v for k, v in data.items() if str(k) in DEFAULT_MINDBOARD_POLICY}
+            patch_doc = {str(k): v for k, v in data.items() if str(k) in ALLOWED_MINDBOARD_POLICY_KEYS}
 
         if not patch_doc:
             return JSONResponse(
@@ -5623,6 +5793,7 @@ def mount_standalone_status_ui(
                 headers={"Cache-Control": "no-store"},
             )
 
+        prev_mb = _get_effective_mindboard_policy(policy)
         try:
             saved_mb = _save_mindboard_policy(policy, patch_doc)
         except ValueError as exc:
@@ -5634,7 +5805,9 @@ def mount_standalone_status_ui(
 
         snap = _state_snapshot(request)
         snap["mindboard_policy"] = saved_mb
-        snap["message"] = _format_mindboard_policy_toast(patch_doc, saved_mb)
+        if isinstance(snap.get("tools_center"), dict):
+            snap["tools_center"]["mindboard_policy"] = dict(saved_mb)
+        snap["message"] = _format_mindboard_policy_toast(patch_doc, saved_mb, prev_mb=prev_mb)
         return _json_with_optional_cookie(snap, request, minted)
 
     async def studio_mindboard_overview_ep(request: Request) -> Response:
@@ -5747,6 +5920,219 @@ def mount_standalone_status_ui(
                 "annotation": ann_res,
                 "overview": overview_doc,
                 "message": msg,
+            },
+            request,
+            minted,
+        )
+
+    async def studio_mindboard_session_lock_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        if data is None:
+            return JSONResponse(
+                {"ok": False, "error": "请求格式无效。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        err_resp, minted = _check_studio_auth(request, data)
+        if err_resp is not None:
+            return err_resp
+
+        policy.refresh()
+        extra_cfg = _read_saved_extra_cfg(policy)
+        mb_pol = _get_effective_mindboard_policy(policy, extra_cfg=extra_cfg)
+
+        act = str(
+            data.get("action") or ("mint_preset" if not data.get("session_id") else "update")
+        ).strip().lower()
+        if act not in ("mint_preset", "update"):
+            return JSONResponse(
+                {"ok": False, "error": f"不支持的会话锁定操作 `{act}`（可选值：mint_preset, update）。"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        def _parse_roots_input(raw_roots: Any) -> Optional[List[str]]:
+            if raw_roots is None:
+                return None
+            if isinstance(raw_roots, str):
+                items = [x.strip() for x in re.split(r"[;\r\n]+", raw_roots) if x.strip()]
+            elif isinstance(raw_roots, Sequence):
+                items = [str(x).strip() for x in raw_roots if str(x).strip()]
+            else:
+                raise ValueError("locked_roots 必须是路径字符串列表。")
+            resolved_out: List[str] = []
+            for it in items:
+                if "\x00" in it:
+                    raise ValueError("目录路径包含非法空字节。")
+                p_it = Path(it).expanduser()
+                if not p_it.is_absolute():
+                    p_it = (policy.primary_workspace / p_it).resolve()
+                else:
+                    p_it = p_it.resolve()
+                s_it = str(p_it)
+                if s_it not in resolved_out:
+                    resolved_out.append(s_it)
+            return resolved_out
+
+        try:
+            raw_roots_field = (
+                data.get("locked_roots")
+                if "locked_roots" in data
+                else (
+                    [data["locked_root"]]
+                    if data.get("locked_root")
+                    else ([data["path"]] if data.get("path") else None)
+                )
+            )
+            parsed_roots = _parse_roots_input(raw_roots_field)
+
+            raw_lm = data.get("lock_mode")
+            raw_mt = data.get("max_tier")
+            eff_lm: Optional[str] = None
+            eff_mt: Optional[str] = None
+            if raw_lm is not None:
+                lm_cand = str(raw_lm).strip().lower()
+                if lm_cand == "readonly":
+                    eff_mt = "readonly"
+                    eff_lm = "full_jail" if (parsed_roots and len(parsed_roots) > 0) else "unlocked"
+                elif lm_cand in VALID_SESSION_LOCK_MODES:
+                    eff_lm = lm_cand
+                else:
+                    raise ValueError(
+                        f"非法的 lock_mode `{raw_lm}`（可选值：unlocked, write_fence, full_jail, readonly）。"
+                    )
+            if raw_mt is not None:
+                mt_cand = str(raw_mt).strip().lower()
+                if mt_cand not in VALID_SESSION_MAX_TIERS:
+                    raise ValueError(f"非法的 max_tier `{raw_mt}`（可选值：inherit, readonly）。")
+                eff_mt = mt_cand
+            elif eff_lm in VALID_SESSION_LOCK_MODES and str(raw_lm or "").strip().lower() != "readonly" and "lock_mode" in data and "max_tier" not in data:
+                eff_mt = "inherit"
+
+            eff_shell: Optional[bool] = None
+            if "allow_native_shell" in data and data.get("allow_native_shell") is not None:
+                eff_shell = parse_bool_flag(data.get("allow_native_shell"), default=True)
+
+            if act == "mint_preset":
+                mint_roots = parsed_roots if parsed_roots is not None else [str(policy.primary_workspace)]
+                if not mint_roots:
+                    mint_roots = [str(policy.primary_workspace)]
+                mint_lm = eff_lm if eff_lm is not None else "write_fence"
+                if mint_lm not in ("unlocked", "write_fence", "full_jail"):
+                    mint_lm = "write_fence"
+                mint_mt = eff_mt if eff_mt is not None else "inherit"
+                mint_shell = eff_shell if eff_shell is not None else True
+                mint_cwd = str(data.get("default_cwd") or mint_roots[0]).strip()
+                folder_name = Path(mint_roots[0]).name or mint_roots[0]
+                mint_label = str(data.get("custom_label") or folder_name).strip()[:120]
+                minted_prof = compat_mint_and_register_session(
+                    policy.state_root,
+                    prefix="sid",
+                    custom_label=mint_label,
+                    default_cwd=mint_cwd,
+                    locked_roots=mint_roots,
+                    lock_mode=mint_lm,
+                    max_tier=mint_mt,
+                    allow_native_shell=mint_shell,
+                    issued_by="human_preset",
+                    new_session_permission="inherit",
+                    guard=policy.guard,
+                    isolation=str(mb_pol.get("isolation") or "per_workspace"),
+                    workspace_root=getattr(policy, "primary_workspace", None),
+                )
+                sid = str(minted_prof["session_id"])
+                eff_pfx = policy.eff_prefix or "pc"
+                mode_zh = (
+                    "仅只读"
+                    if mint_mt == "readonly"
+                    else (
+                        "读写全锁死"
+                        if mint_lm == "full_jail"
+                        else ("读放开·写锁死" if mint_lm == "write_fence" else "默认目录锚定")
+                    )
+                )
+                wake_prompt = (
+                    f"本对话已绑定本地目录锁定会话（{mode_zh}：{mint_roots[0]}），"
+                    f"请在本次及后续所有工具调用中原样传入 caller=\"{sid}\"（切勿改传 'new' 或其他占位值）。"
+                    f"请先调用 {eff_pfx}_get_status(caller=\"{sid}\") 核验会话与工作目录。"
+                )
+                overview_doc = _collect_mindboard_overview(
+                    policy,
+                    mb_pol,
+                    fallback_store=_mb_fallback_store,
+                    max_sessions=30,
+                    max_messages=30,
+                )
+                return _json_with_optional_cookie(
+                    {
+                        "ok": True,
+                        "action": "mint_preset",
+                        "session_id": sid,
+                        "session": minted_prof,
+                        "wake_prompt": wake_prompt,
+                        "overview": overview_doc,
+                        "message": f"已为「{folder_name}」预建锁定会话 {sid}，唤醒提示词已复制",
+                    },
+                    request,
+                    minted,
+                )
+
+            sid_upd = str(data.get("session_id") or "").strip()
+            if not sid_upd or is_dirty_session_placeholder(sid_upd) or sid_upd.lower() == "new":
+                raise ValueError("请提供合法的目标会话 ID（session_id）。")
+            if len(sid_upd) > 128:
+                raise ValueError("会话 ID 长度不能超过 128 个字符。")
+
+            upd_label = str(data["custom_label"]).strip()[:120] if "custom_label" in data and data.get("custom_label") is not None else None
+            upd_cwd: Optional[str] = None
+            if "default_cwd" in data and data.get("default_cwd") is not None:
+                raw_dc = str(data.get("default_cwd") or "").strip()
+                if raw_dc:
+                    dc_parsed = _parse_roots_input([raw_dc])
+                    upd_cwd = dc_parsed[0] if dc_parsed else raw_dc
+                else:
+                    upd_cwd = ""
+            elif parsed_roots is not None:
+                upd_cwd = parsed_roots[0] if parsed_roots else ""
+
+            if eff_lm in ("write_fence", "full_jail") and parsed_roots is not None and len(parsed_roots) == 0:
+                raise ValueError("启用目录锁定时请至少指定一个目标目录。")
+
+            updated_prof = compat_update_session_lock_policy(
+                policy.state_root,
+                sid_upd,
+                custom_label=upd_label,
+                default_cwd=upd_cwd,
+                locked_roots=parsed_roots,
+                lock_mode=eff_lm,
+                max_tier=eff_mt,
+                allow_native_shell=eff_shell,
+                guard=policy.guard,
+                isolation=str(mb_pol.get("isolation") or "per_workspace"),
+                workspace_root=getattr(policy, "primary_workspace", None),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        overview_doc = _collect_mindboard_overview(
+            policy,
+            mb_pol,
+            fallback_store=_mb_fallback_store,
+            max_sessions=30,
+            max_messages=30,
+        )
+        return _json_with_optional_cookie(
+            {
+                "ok": True,
+                "action": "update",
+                "session_id": sid_upd,
+                "session": updated_prof,
+                "overview": overview_doc,
+                "message": f"已保存会话「{sid_upd}」的目录锁定与权限设置",
             },
             request,
             minted,
@@ -9024,6 +9410,7 @@ def mount_standalone_status_ui(
         Route("/api/studio/mindboard/policy", endpoint=studio_mindboard_policy_ep, methods=["POST"]),
         Route("/api/studio/mindboard/overview", endpoint=studio_mindboard_overview_ep, methods=["GET"]),
         Route("/api/studio/mindboard/annotate", endpoint=studio_mindboard_annotate_ep, methods=["POST"]),
+        Route("/api/studio/mindboard/session_lock", endpoint=studio_mindboard_session_lock_ep, methods=["POST"]),
         Route("/api/studio/connection", endpoint=studio_connection_ep, methods=["POST"]),
         Route("/api/studio/connectivity-check", endpoint=studio_connectivity_check_ep, methods=["POST"]),
         Route("/api/studio/tasks", endpoint=studio_tasks_ep, methods=["GET", "POST"]),

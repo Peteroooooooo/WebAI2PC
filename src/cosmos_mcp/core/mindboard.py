@@ -28,11 +28,12 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from . import memory as _legacy_wm
 from .guard import (
     WorkspaceGuard,
+    canonical_realpath,
     default_user_state_dir,
     expand_env_and_tilde,
     redact_sensitive_output,
@@ -55,14 +56,41 @@ OVERVIEW_DEBOUNCE_SEC = 0.25
 
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
-SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "strict")
+SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "required_fast", "strict")
 MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = SESSION_ID_POLICIES
+MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
+SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
+SESSION_ISSUED_BY_MODES: Tuple[str, ...] = ("server_minted", "human_preset", "auto")
 INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
 MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = INSTRUCTIONS_MODES
 PIGGYBACK_MODES: Tuple[str, ...] = ("all_tools", "mindboard_only", "off")
 MINDBOARD_PIGGYBACK_MODES: Tuple[str, ...] = PIGGYBACK_MODES
 SCOPE_GUARD_MODES: Tuple[str, ...] = ("record_only", "lock_initial")
 MINDBOARD_SCOPE_GUARDS: Tuple[str, ...] = SCOPE_GUARD_MODES
+
+
+class SessionPolicyError(PermissionError, ValueError):
+    """Raised when session lock/policy parameters violate enum or global workspace intersection rules."""
+
+
+class _DefaultInheritTier(str):
+    """Sentinel `'inherit'` string distinguishing omitted `max_tier` from explicit `max_tier='inherit'`."""
+
+
+_DEFAULT_MAX_TIER: str = _DefaultInheritTier("inherit")
+
+_SESSION_EXTRA_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
+    ("issued_by", "TEXT NOT NULL DEFAULT 'auto'"),
+    ("custom_label", "TEXT NOT NULL DEFAULT ''"),
+    ("default_cwd", "TEXT NOT NULL DEFAULT ''"),
+    ("locked_roots_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("lock_mode", "TEXT NOT NULL DEFAULT 'unlocked'"),
+    ("max_tier", "TEXT NOT NULL DEFAULT 'inherit'"),
+    ("allow_native_shell", "INTEGER NOT NULL DEFAULT 1"),
+    ("last_tool", "TEXT NOT NULL DEFAULT ''"),
+    ("last_target_path", "TEXT NOT NULL DEFAULT ''"),
+)
 
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
@@ -82,6 +110,8 @@ _PLACEHOLDER_IDS: Set[str] = {
 
 _DB_INIT_LOCK = threading.RLock()
 _INITIALIZED_MINDBOARD_DBS: Set[str] = set()
+_IN_MEMORY_FALLBACK_LOCK = threading.RLock()
+_IN_MEMORY_FALLBACK_STORES: Dict[str, "_InMemoryMindboardFallback"] = {}
 _BELL_SEEN_LOCK = threading.RLock()
 _BELL_SEEN_SEQ_BY_CONN: Dict[str, int] = {}
 _NUDGE_SEEN_CONNS: Set[str] = set()
@@ -244,14 +274,35 @@ def resolve_mindboard_db_path(
     return mb_dir / "mindboard.sqlite3"
 
 
+def _ensure_sessions_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate legacy `sessions` tables to include all session security/lock columns."""
+    existing_cols = {
+        str(col_row[1]).strip().lower()
+        for col_row in conn.execute("PRAGMA table_info(sessions);").fetchall()
+        if len(col_row) > 1
+    }
+    for col_name, col_ddl in _SESSION_EXTRA_COLUMN_DEFS:
+        if col_name.lower() not in existing_cols:
+            conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_ddl};")
+
+
 def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    norm_k = os.path.normcase(str(db_path.resolve()))
-    if norm_k not in _INITIALIZED_MINDBOARD_DBS or not db_path.exists():
+    resolved_db = db_path.resolve()
+    norm_base = os.path.normcase(str(resolved_db))
+    stat_sig = ""
+    if resolved_db.exists():
+        try:
+            st = resolved_db.stat()
+            stat_sig = f":{st.st_ctime_ns}:{1 if st.st_size > 0 else 0}"
+        except OSError:
+            stat_sig = ""
+    init_key = f"{norm_base}{stat_sig}"
+    if init_key not in _INITIALIZED_MINDBOARD_DBS or not resolved_db.exists():
         with _DB_INIT_LOCK:
-            if norm_k not in _INITIALIZED_MINDBOARD_DBS or not db_path.exists():
+            if init_key not in _INITIALIZED_MINDBOARD_DBS or not resolved_db.exists():
                 init_c = sqlite3.connect(
-                    str(db_path),
+                    str(resolved_db),
                     timeout=max(1.0, busy_timeout_ms / 1000.0),
                     isolation_level=None,
                 )
@@ -280,10 +331,20 @@ def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_T
                             scope_locked INTEGER NOT NULL DEFAULT 0,
                             rev INTEGER NOT NULL DEFAULT 1,
                             created_at REAL NOT NULL,
-                            updated_at REAL NOT NULL
+                            updated_at REAL NOT NULL,
+                            issued_by TEXT NOT NULL DEFAULT 'auto',
+                            custom_label TEXT NOT NULL DEFAULT '',
+                            default_cwd TEXT NOT NULL DEFAULT '',
+                            locked_roots_json TEXT NOT NULL DEFAULT '[]',
+                            lock_mode TEXT NOT NULL DEFAULT 'unlocked',
+                            max_tier TEXT NOT NULL DEFAULT 'inherit',
+                            allow_native_shell INTEGER NOT NULL DEFAULT 1,
+                            last_tool TEXT NOT NULL DEFAULT '',
+                            last_target_path TEXT NOT NULL DEFAULT ''
                         );
                         """
                     )
+                    _ensure_sessions_columns(init_c)
                     init_c.execute(
                         """
                         CREATE TABLE IF NOT EXISTS board_messages (
@@ -314,12 +375,17 @@ def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_T
                     )
                     init_c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);")
                     init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_created ON board_messages(created_at DESC, seq DESC);")
-                    _INITIALIZED_MINDBOARD_DBS.add(norm_k)
+                    try:
+                        st_after = resolved_db.stat()
+                        post_key = f"{norm_base}:{st_after.st_ctime_ns}:{1 if st_after.st_size > 0 else 0}"
+                    except OSError:
+                        post_key = init_key
+                    _INITIALIZED_MINDBOARD_DBS.add(post_key)
                 finally:
                     init_c.close()
 
     conn = sqlite3.connect(
-        str(db_path),
+        str(resolved_db),
         timeout=max(1.0, busy_timeout_ms / 1000.0),
         isolation_level=None,
     )
@@ -382,60 +448,101 @@ def _clean_str_list(
     return out
 
 
-def _session_row_to_full_dict(row: sqlite3.Row, *, include_scope_history: bool = True) -> Dict[str, Any]:
-    oq = _loads_list(row["open_questions_json"])
-    slots = _loads_dict(row["slots_json"])
-    refs = _loads_list(row["refs_json"])
-    init_sc = str(row["initial_scope"] or "")
-    cur_sc = str(row["current_scope"] or "")
-    st = str(row["status"] or "exploring")
+def _row_val(row: Union[sqlite3.Row, Mapping[str, Any]], key: str, default: Any = None) -> Any:
+    try:
+        val = row[key]
+        return default if val is None else val
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def _extract_session_security_fields(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
+    raw_roots = _row_val(row, "locked_roots", None)
+    if isinstance(raw_roots, list):
+        locked_roots = [str(x) for x in raw_roots if str(x).strip()]
+    else:
+        locked_roots = [str(x) for x in _loads_list(_row_val(row, "locked_roots_json", "[]")) if str(x).strip()]
+    raw_shell = _row_val(row, "allow_native_shell", 1)
+    allow_shell = bool(int(raw_shell)) if isinstance(raw_shell, (int, float, bool)) else (str(raw_shell).strip().lower() not in ("0", "false", "no", "off"))
+    return {
+        "issued_by": str(_row_val(row, "issued_by", "auto") or "auto"),
+        "custom_label": str(_row_val(row, "custom_label", "") or ""),
+        "default_cwd": str(_row_val(row, "default_cwd", "") or ""),
+        "locked_roots": locked_roots,
+        "lock_mode": str(_row_val(row, "lock_mode", "unlocked") or "unlocked"),
+        "max_tier": str(_row_val(row, "max_tier", "inherit") or "inherit"),
+        "allow_native_shell": allow_shell,
+        "last_tool": str(_row_val(row, "last_tool", "") or ""),
+        "last_target_path": str(_row_val(row, "last_target_path", "") or ""),
+    }
+
+
+def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, include_scope_history: bool = True) -> Dict[str, Any]:
+    oq = _loads_list(_row_val(row, "open_questions_json", "[]"))
+    slots = _loads_dict(_row_val(row, "slots_json", "{}"))
+    refs = _loads_list(_row_val(row, "refs_json", "[]"))
+    init_sc = str(_row_val(row, "initial_scope", "") or "")
+    cur_sc = str(_row_val(row, "current_scope", "") or "")
+    st = str(_row_val(row, "status", "exploring") or "exploring")
+    upd_ts = float(_row_val(row, "updated_at", 0.0) or 0.0)
+    crt_ts = float(_row_val(row, "created_at", upd_ts) or upd_ts)
     out: Dict[str, Any] = {
-        "session_id": str(row["session_id"]),
-        "title": str(row["title"] or ""),
+        "session_id": str(_row_val(row, "session_id", "")),
+        "title": str(_row_val(row, "title", "") or ""),
         "initial_scope": init_sc,
         "current_scope": cur_sc,
         "status": st,
         "session_status": st,
-        "retention": str(row["retention"] or "working"),
-        "thought": str(row["thought"] or ""),
-        "associations": str(row["associations"] or ""),
-        "assumptions": str(row["assumptions"] or ""),
+        "retention": str(_row_val(row, "retention", "working") or "working"),
+        "thought": str(_row_val(row, "thought", "") or ""),
+        "associations": str(_row_val(row, "associations", "") or ""),
+        "assumptions": str(_row_val(row, "assumptions", "") or ""),
         "open_questions": oq,
         "open_questions_count": len(oq),
-        "reader_prediction": str(row["reader_prediction"] or ""),
-        "skeleton": str(row["skeleton"] or ""),
+        "reader_prediction": str(_row_val(row, "reader_prediction", "") or ""),
+        "skeleton": str(_row_val(row, "skeleton", "") or ""),
         "slots": slots,
         "extra_slots": dict(slots),
         "refs": refs,
-        "scope_locked": bool(row["scope_locked"]),
-        "rev": int(row["rev"]),
-        "created_at": float(row["created_at"]),
-        "updated_at": float(row["updated_at"]),
-        "updated_iso": _utc_iso(float(row["updated_at"])),
+        "scope_locked": bool(_row_val(row, "scope_locked", 0)),
+        "rev": int(_row_val(row, "rev", 1)),
+        "created_at": crt_ts,
+        "updated_at": upd_ts,
+        "updated_iso": _utc_iso(upd_ts),
+        **_extract_session_security_fields(row),
     }
     if include_scope_history:
-        out["scope_history"] = _loads_list(row["scope_history_json"])
+        out["scope_history"] = _loads_list(_row_val(row, "scope_history_json", "[]"))
     return out
 
 
-def _session_row_to_radar_dict(row: sqlite3.Row) -> Dict[str, Any]:
-    oq = _loads_list(row["open_questions_json"])
-    st = str(row["status"] or "exploring")
+def _session_row_to_summary_dict(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
+    oq = _loads_list(_row_val(row, "open_questions_json", "[]"))
+    st = str(_row_val(row, "status", "exploring") or "exploring")
+    upd_ts = float(_row_val(row, "updated_at", 0.0) or 0.0)
+    crt_ts = float(_row_val(row, "created_at", upd_ts) or upd_ts)
     return {
-        "session_id": str(row["session_id"]),
-        "title": str(row["title"] or ""),
-        "initial_scope": str(row["initial_scope"] or ""),
-        "current_scope": str(row["current_scope"] or ""),
+        "session_id": str(_row_val(row, "session_id", "")),
+        "title": str(_row_val(row, "title", "") or ""),
+        "initial_scope": str(_row_val(row, "initial_scope", "") or ""),
+        "current_scope": str(_row_val(row, "current_scope", "") or ""),
         "status": st,
         "session_status": st,
-        "retention": str(row["retention"] or "working"),
+        "retention": str(_row_val(row, "retention", "working") or "working"),
+        "scope_locked": bool(_row_val(row, "scope_locked", 0)),
         "open_questions_count": len(oq),
         "open_questions": oq[:5],
-        "refs": _loads_list(row["refs_json"]),
-        "rev": int(row["rev"]),
-        "updated_at": float(row["updated_at"]),
-        "updated_iso": _utc_iso(float(row["updated_at"])),
+        "refs": _loads_list(_row_val(row, "refs_json", "[]")),
+        "rev": int(_row_val(row, "rev", 1)),
+        "created_at": crt_ts,
+        "updated_at": upd_ts,
+        "updated_iso": _utc_iso(upd_ts),
+        **_extract_session_security_fields(row),
     }
+
+
+def _session_row_to_radar_dict(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
+    return _session_row_to_summary_dict(row)
 
 
 def _msg_row_to_dict(row: sqlite3.Row, *, wrap_untrusted: bool = False) -> Dict[str, Any]:
@@ -1724,6 +1831,1083 @@ def attach_sideband_fields_to_result(result: Any, sideband_fields: Dict[str, Any
     return result
 
 
+def _cursor_row_to_synthetic_session_dict(cur_row: Union[sqlite3.Row, Mapping[str, Any]], *, full: bool = False) -> Dict[str, Any]:
+    sid = str(_row_val(cur_row, "session_id", ""))
+    recent_tools = _loads_list(_row_val(cur_row, "recent_tools_json", "[]"))
+    last_seen = float(_row_val(cur_row, "last_seen_at", 0.0) or 0.0)
+    last_tool = ""
+    last_target = ""
+    if recent_tools and isinstance(recent_tools[-1], dict):
+        last_tool = str(recent_tools[-1].get("tool") or "")
+        last_target = str(recent_tools[-1].get("target") or "")
+    synth_row: Dict[str, Any] = {
+        "session_id": sid,
+        "title": "",
+        "initial_scope": "",
+        "current_scope": "",
+        "scope_history_json": "[]",
+        "status": "active",
+        "retention": "working",
+        "thought": "",
+        "associations": "",
+        "assumptions": "",
+        "open_questions_json": "[]",
+        "reader_prediction": "",
+        "skeleton": "",
+        "slots_json": "{}",
+        "refs_json": "[]",
+        "scope_locked": 0,
+        "rev": 0,
+        "created_at": last_seen,
+        "updated_at": last_seen,
+        "issued_by": "auto",
+        "custom_label": "",
+        "default_cwd": "",
+        "locked_roots_json": "[]",
+        "lock_mode": "unlocked",
+        "max_tier": "inherit",
+        "allow_native_shell": 1,
+        "last_tool": last_tool,
+        "last_target_path": last_target,
+    }
+    if full:
+        return _session_row_to_full_dict(synth_row, include_scope_history=True)
+    return _session_row_to_summary_dict(synth_row)
+
+
+def _normalize_and_validate_session_paths(
+    *,
+    default_cwd: Optional[Union[str, Path]] = None,
+    locked_roots: Optional[Union[str, Sequence[Union[str, Path]]]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    """
+    Canonicalize `default_cwd` and `locked_roots` via `canonical_realpath` and enforce the
+    strict workspace intersection invariant (`guard.restrict_to_workspace` never escalated).
+    """
+    norm_cwd: Optional[str] = None
+    if default_cwd is not None:
+        raw_dc = str(default_cwd).strip()
+        if not raw_dc:
+            norm_cwd = ""
+        else:
+            dc_real = canonical_realpath(expand_env_and_tilde(raw_dc))
+            if guard is not None and guard.restrict_to_workspace and guard.workspace_roots:
+                if not guard._is_under_any_workspace(dc_real):
+                    ws_disp = ", ".join(f"`{w}`" for w in guard.workspace_roots)
+                    raise SessionPolicyError(
+                        f"[SESSION POLICY INTERSECTION VIOLATION]: `default_cwd` (`{dc_real}`) escapes authorized global workspace roots [{ws_disp}]."
+                    )
+            if guard is not None:
+                dc_low = str(dc_real).lower().rstrip("\\/")
+                if guard._is_state_secret_or_conn_file(dc_real) or any(
+                    dc_low == p or dc_low.startswith(p + ("\\" if os.name == "nt" else "/"))
+                    for p in guard._read_blocked_prefixes()
+                ):
+                    raise SessionPolicyError(
+                        f"[SESSION POLICY INTERSECTION VIOLATION]: `default_cwd` (`{dc_real}`) points inside protected MCP state/secrets."
+                    )
+            norm_cwd = str(dc_real)
+
+    norm_roots: Optional[List[str]] = None
+    if locked_roots is not None:
+        if isinstance(locked_roots, (str, Path)):
+            s_lr = str(locked_roots).strip()
+            if not s_lr:
+                raw_items: List[Any] = []
+            elif s_lr.startswith("["):
+                parsed_lr = _loads_list(s_lr)
+                raw_items = parsed_lr if parsed_lr else [s_lr]
+            else:
+                raw_items = [s_lr]
+        elif isinstance(locked_roots, Sequence):
+            raw_items = list(locked_roots)
+        else:
+            raise SessionPolicyError(f"`locked_roots` must be a sequence of directory paths, got {type(locked_roots).__name__}.")
+
+        dedup_roots: List[str] = []
+        seen_keys: Set[str] = set()
+        for item in raw_items:
+            if item is None or isinstance(item, bool):
+                continue
+            item_s = str(item).strip()
+            if not item_s:
+                continue
+            lr_real = canonical_realpath(expand_env_and_tilde(item_s))
+            if guard is not None and guard.restrict_to_workspace and guard.workspace_roots:
+                if not guard._is_under_any_workspace(lr_real):
+                    ws_disp = ", ".join(f"`{w}`" for w in guard.workspace_roots)
+                    raise SessionPolicyError(
+                        f"[SESSION POLICY INTERSECTION VIOLATION]: locked root `{lr_real}` is outside global authorized workspace roots [{ws_disp}]."
+                    )
+            if guard is not None:
+                lr_low = str(lr_real).lower().rstrip("\\/")
+                if guard._is_state_secret_or_conn_file(lr_real) or any(
+                    lr_low == p or lr_low.startswith(p + ("\\" if os.name == "nt" else "/"))
+                    for p in guard._write_blocked_prefixes()
+                ):
+                    raise SessionPolicyError(
+                        f"[SESSION POLICY INTERSECTION VIOLATION]: locked root `{lr_real}` overlaps protected MCP internal state/config directory."
+                    )
+            k = os.path.normcase(str(lr_real)).rstrip("\\/")
+            if k not in seen_keys:
+                seen_keys.add(k)
+                dedup_roots.append(str(lr_real))
+        norm_roots = dedup_roots
+
+    return norm_cwd, norm_roots
+
+
+def _validate_session_policy_enums(
+    *,
+    lock_mode: Optional[str] = None,
+    max_tier: Optional[str] = None,
+    issued_by: Optional[str] = None,
+    new_session_permission: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    clean_lm: Optional[str] = None
+    if lock_mode is not None:
+        clean_lm = str(lock_mode).strip().lower()
+        if clean_lm not in SESSION_LOCK_MODES:
+            raise SessionPolicyError(f"Invalid `lock_mode` {lock_mode!r}; expected one of {SESSION_LOCK_MODES}.")
+
+    clean_mt: Optional[str] = None
+    if max_tier is not None:
+        clean_mt = str(max_tier).strip().lower()
+        if clean_mt not in SESSION_MAX_TIERS:
+            raise SessionPolicyError(f"Invalid `max_tier` {max_tier!r}; expected one of {SESSION_MAX_TIERS}.")
+
+    clean_ib: Optional[str] = None
+    if issued_by is not None:
+        clean_ib = str(issued_by).strip().lower()
+        if clean_ib not in SESSION_ISSUED_BY_MODES:
+            raise SessionPolicyError(f"Invalid `issued_by` {issued_by!r}; expected one of {SESSION_ISSUED_BY_MODES}.")
+
+    clean_nsp: Optional[str] = None
+    if new_session_permission is not None:
+        clean_nsp = str(new_session_permission).strip().lower()
+        if clean_nsp not in MINDBOARD_NEW_SESSION_PERMISSIONS:
+            raise SessionPolicyError(
+                f"Invalid `new_session_permission` {new_session_permission!r}; expected one of {MINDBOARD_NEW_SESSION_PERMISSIONS}."
+            )
+
+    return clean_lm, clean_mt, clean_ib, clean_nsp
+
+
+def _resolve_session_db_candidates(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    workspace_root: Optional[Union[Path, str]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+) -> Tuple[Path, List[Path]]:
+    """
+    Resolve `(primary_db_path, candidate_db_paths)` so session profiles minted with or without
+    `guard` (`per_workspace` vs base `<state_root>/mindboard/mindboard.sqlite3`) remain seamlessly
+    discoverable across Protocol and Studio endpoints.
+    """
+    explicit_db: Optional[Path] = None
+    if db_path is not None and str(db_path).strip():
+        explicit_db = Path(expand_env_and_tilde(str(db_path).strip())).expanduser().resolve()
+    elif state_root is not None and str(state_root).strip():
+        sr_cand = Path(expand_env_and_tilde(str(state_root).strip())).expanduser().resolve()
+        if sr_cand.suffix.lower() in (".sqlite3", ".db", ".sqlite") or sr_cand.is_file():
+            explicit_db = sr_cand
+
+    if explicit_db is not None:
+        primary = explicit_db
+    else:
+        primary = resolve_mindboard_db_path(
+            state_root=state_root,
+            workspace_root=workspace_root,
+            guard=guard,
+            isolation=isolation,
+        )
+
+    cands: List[Path] = [primary]
+    seen_norm: Set[str] = {os.path.normcase(str(primary))}
+
+    def _add_cand(p: Path) -> None:
+        nk = os.path.normcase(str(p))
+        if nk not in seen_norm:
+            seen_norm.add(nk)
+            cands.append(p)
+
+    mb_root: Optional[Path] = None
+    if explicit_db is not None:
+        if explicit_db.parent.parent.name.lower() == "workspaces" and explicit_db.parent.parent.parent.name.lower() == "mindboard":
+            mb_root = explicit_db.parent.parent.parent
+        elif explicit_db.parent.name.lower() == "mindboard":
+            mb_root = explicit_db.parent
+    else:
+        if state_root is not None and str(state_root).strip():
+            mb_root = Path(expand_env_and_tilde(str(state_root).strip())).expanduser().resolve() / "mindboard"
+        elif guard is not None:
+            mb_root = guard.effective_state_root() / "mindboard"
+
+    if mb_root is not None:
+        root_db = mb_root / "mindboard.sqlite3"
+        if root_db.is_file():
+            _add_cand(root_db)
+        ws_parent = mb_root / "workspaces"
+        if ws_parent.is_dir():
+            try:
+                ws_dbs = [
+                    sub / "mindboard.sqlite3"
+                    for sub in ws_parent.iterdir()
+                    if sub.is_dir() and (sub / "mindboard.sqlite3").is_file()
+                ]
+                ws_dbs.sort(key=lambda p: p.stat().st_mtime_ns if p.exists() else 0, reverse=True)
+                for wdb in ws_dbs:
+                    _add_cand(wdb)
+            except OSError:
+                pass
+
+    return primary, cands
+
+
+class _InMemoryMindboardFallback:
+    """Thread-safe in-memory session security & blackboard fallback mirroring the SQLite `sessions` schema."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.sessions: Dict[str, Dict[str, Any]] = {}
+        self.board_messages: List[Dict[str, Any]] = []
+        self.delivery_cursors: Dict[str, Dict[str, Any]] = {}
+
+    def mint_and_register_session(
+        self,
+        *,
+        prefix: str = "sid",
+        custom_label: str = "",
+        default_cwd: str = "",
+        locked_roots: Optional[Sequence[Union[str, Path]]] = None,
+        lock_mode: str = "unlocked",
+        max_tier: str = _DEFAULT_MAX_TIER,
+        allow_native_shell: bool = True,
+        issued_by: str = "server_minted",
+        new_session_permission: str = "inherit",
+        guard: Optional[WorkspaceGuard] = None,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_lm, _, clean_ib, clean_nsp = _validate_session_policy_enums(
+            lock_mode=lock_mode,
+            issued_by=issued_by,
+            new_session_permission=new_session_permission,
+        )
+        assert clean_lm is not None and clean_ib is not None and clean_nsp is not None
+        if clean_ib == "server_minted" and clean_nsp == "readonly" and max_tier is _DEFAULT_MAX_TIER:
+            eff_mt = "readonly"
+        else:
+            _, validated_mt, _, _ = _validate_session_policy_enums(max_tier=str(max_tier))
+            assert validated_mt is not None
+            eff_mt = validated_mt
+
+        norm_cwd, norm_roots = _normalize_and_normalize_pair(default_cwd, locked_roots, guard)
+        clean_pfx = re.sub(r"[^A-Za-z0-9_]", "", str(prefix or "sid").strip())[:16] or "sid"
+        clean_lbl = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS]
+        now = time.time()
+        with self._lock:
+            if session_id is not None and str(session_id).strip() and str(session_id).strip().lower() != "new":
+                sid, _, err = normalize_session_id(session_id, allow_new=False)
+                if err:
+                    raise SessionPolicyError(err)
+            else:
+                sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+                while sid in self.sessions:
+                    sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+            rec: Dict[str, Any] = {
+                "session_id": sid,
+                "title": clean_lbl,
+                "initial_scope": "",
+                "current_scope": "",
+                "scope_history_json": "[]",
+                "status": "active",
+                "retention": "working",
+                "thought": "",
+                "associations": "",
+                "assumptions": "",
+                "open_questions_json": "[]",
+                "reader_prediction": "",
+                "skeleton": "",
+                "slots_json": "{}",
+                "refs_json": "[]",
+                "scope_locked": 0,
+                "rev": 0,
+                "created_at": now,
+                "updated_at": now,
+                "issued_by": clean_ib,
+                "custom_label": clean_lbl,
+                "default_cwd": norm_cwd,
+                "locked_roots_json": json.dumps(norm_roots, ensure_ascii=False),
+                "lock_mode": clean_lm,
+                "max_tier": eff_mt,
+                "allow_native_shell": 1 if bool(allow_native_shell) else 0,
+                "last_tool": "",
+                "last_target_path": "",
+            }
+            self.sessions[sid] = rec
+            return _session_row_to_summary_dict(rec)
+
+    def get_session_security_profile(self, session_id: str) -> Optional[Dict[str, Any]]:
+        sid, _, err = normalize_session_id(session_id, allow_new=False)
+        if err:
+            return None
+        with self._lock:
+            rec = self.sessions.get(sid)
+            if rec is None:
+                return None
+            return _session_row_to_security_profile(rec)
+
+    def update_session_lock_policy(
+        self,
+        session_id: str,
+        *,
+        custom_label: Optional[str] = None,
+        default_cwd: Optional[str] = None,
+        locked_roots: Optional[Sequence[Union[str, Path]]] = None,
+        lock_mode: Optional[str] = None,
+        max_tier: Optional[str] = None,
+        allow_native_shell: Optional[bool] = None,
+        guard: Optional[WorkspaceGuard] = None,
+    ) -> Dict[str, Any]:
+        sid, _, err = normalize_session_id(session_id, allow_new=False)
+        if err:
+            raise SessionPolicyError(err)
+        clean_lm, clean_mt, _, _ = _validate_session_policy_enums(lock_mode=lock_mode, max_tier=max_tier)
+        norm_cwd, norm_roots = _normalize_and_validate_session_paths(
+            default_cwd=default_cwd,
+            locked_roots=locked_roots,
+            guard=guard,
+        )
+        now = time.time()
+        with self._lock:
+            rec = self.sessions.get(sid)
+            if rec is None:
+                lbl_init = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS] if custom_label is not None else ""
+                rec = {
+                    "session_id": sid,
+                    "title": lbl_init,
+                    "initial_scope": "",
+                    "current_scope": "",
+                    "scope_history_json": "[]",
+                    "status": "active",
+                    "retention": "working",
+                    "thought": "",
+                    "associations": "",
+                    "assumptions": "",
+                    "open_questions_json": "[]",
+                    "reader_prediction": "",
+                    "skeleton": "",
+                    "slots_json": "{}",
+                    "refs_json": "[]",
+                    "scope_locked": 0,
+                    "rev": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                    "issued_by": "human_preset",
+                    "custom_label": lbl_init,
+                    "default_cwd": norm_cwd if norm_cwd is not None else "",
+                    "locked_roots_json": json.dumps(norm_roots if norm_roots is not None else [], ensure_ascii=False),
+                    "lock_mode": clean_lm if clean_lm is not None else "unlocked",
+                    "max_tier": clean_mt if clean_mt is not None else "inherit",
+                    "allow_native_shell": (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else 1,
+                    "last_tool": "",
+                    "last_target_path": "",
+                }
+                self.sessions[sid] = rec
+            else:
+                if custom_label is not None:
+                    clean_l = _redact(str(custom_label).strip(), guard)[:MAX_TITLE_CHARS]
+                    rec["custom_label"] = clean_l
+                    if not rec.get("title"):
+                        rec["title"] = clean_l
+                if norm_cwd is not None:
+                    rec["default_cwd"] = norm_cwd
+                if norm_roots is not None:
+                    rec["locked_roots_json"] = json.dumps(norm_roots, ensure_ascii=False)
+                if clean_lm is not None:
+                    rec["lock_mode"] = clean_lm
+                if clean_mt is not None:
+                    rec["max_tier"] = clean_mt
+                if allow_native_shell is not None:
+                    rec["allow_native_shell"] = 1 if bool(allow_native_shell) else 0
+                rec["updated_at"] = now
+            return _session_row_to_summary_dict(rec)
+
+    def record_session_tool_activity(
+        self,
+        session_id: str,
+        *,
+        tool_name: str = "",
+        target_path: str = "",
+        auto_anchor_cwd: bool = True,
+        guard: Optional[WorkspaceGuard] = None,
+    ) -> None:
+        sid, _, err = normalize_session_id(session_id, allow_new=False)
+        if err:
+            return
+        clean_tool = str(tool_name or "").strip()[:80]
+        clean_target = _redact(str(target_path or "").strip(), guard)[:500]
+        anchor_dir = _infer_auto_anchor_cwd(target_path, guard=guard) if auto_anchor_cwd else ""
+        now = time.time()
+        with self._lock:
+            rec = self.sessions.get(sid)
+            if rec is None:
+                self.sessions[sid] = {
+                    "session_id": sid,
+                    "title": "",
+                    "initial_scope": "",
+                    "current_scope": "",
+                    "scope_history_json": "[]",
+                    "status": "active",
+                    "retention": "working",
+                    "thought": "",
+                    "associations": "",
+                    "assumptions": "",
+                    "open_questions_json": "[]",
+                    "reader_prediction": "",
+                    "skeleton": "",
+                    "slots_json": "{}",
+                    "refs_json": "[]",
+                    "scope_locked": 0,
+                    "rev": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                    "issued_by": "auto",
+                    "custom_label": "",
+                    "default_cwd": anchor_dir,
+                    "locked_roots_json": "[]",
+                    "lock_mode": "unlocked",
+                    "max_tier": "inherit",
+                    "allow_native_shell": 1,
+                    "last_tool": clean_tool,
+                    "last_target_path": clean_target,
+                }
+            else:
+                if clean_tool:
+                    rec["last_tool"] = clean_tool
+                if clean_target:
+                    rec["last_target_path"] = clean_target
+                if auto_anchor_cwd and anchor_dir and not str(rec.get("default_cwd") or "").strip():
+                    rec["default_cwd"] = anchor_dir
+                rec["updated_at"] = now
+
+    def get_mindboard_overview(self, *, max_sessions: int = 50, max_messages: int = 60) -> Dict[str, Any]:
+        with self._lock:
+            ordered = sorted(self.sessions.values(), key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
+            sess_out = [_session_row_to_summary_dict(r) for r in ordered[: max(1, int(max_sessions))]]
+            msgs_out = list(reversed(self.board_messages[-max(1, int(max_messages)) :]))
+        return {
+            "ok": True,
+            "generated_iso": _utc_iso(),
+            "sessions": sess_out,
+            "active_sessions": [s for s in sess_out if s.get("status") not in ("done", "archived")],
+            "messages": msgs_out,
+            "recent_tools_by_session": {},
+        }
+
+
+def _normalize_and_normalize_pair(
+    default_cwd: str,
+    locked_roots: Optional[Sequence[Union[str, Path]]],
+    guard: Optional[WorkspaceGuard],
+) -> Tuple[str, List[str]]:
+    nc, nr = _normalize_and_validate_session_paths(
+        default_cwd=default_cwd,
+        locked_roots=locked_roots if locked_roots is not None else [],
+        guard=guard,
+    )
+    return (nc or ""), (nr or [])
+
+
+def _session_row_to_security_profile(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
+    sec = _extract_session_security_fields(row)
+    upd_ts = float(_row_val(row, "updated_at", 0.0) or 0.0)
+    return {
+        "session_id": str(_row_val(row, "session_id", "")),
+        **sec,
+        "updated_at": upd_ts,
+        "updated_iso": _utc_iso(upd_ts),
+        "title": str(_row_val(row, "title", "") or ""),
+        "status": str(_row_val(row, "status", "exploring") or "exploring"),
+    }
+
+
+def _infer_auto_anchor_cwd(target_path: str, *, guard: Optional[WorkspaceGuard] = None) -> str:
+    raw_t = str(target_path or "").strip()
+    if not raw_t:
+        return ""
+    try:
+        expanded = expand_env_and_tilde(raw_t)
+        p = Path(expanded)
+        if not p.is_absolute():
+            if guard is not None and guard.workspace_roots:
+                p = guard.workspace_roots[0] / p
+            else:
+                return ""
+        rp = canonical_realpath(p)
+        cand_dir: Optional[Path] = None
+        if rp.is_dir():
+            cand_dir = rp
+        elif rp.parent.is_dir() and (rp.exists() or rp.parent != Path(rp.anchor)):
+            cand_dir = canonical_realpath(rp.parent)
+        if cand_dir is None:
+            return ""
+        if guard is not None and guard.restrict_to_workspace and guard.workspace_roots:
+            if not guard._is_under_any_workspace(cand_dir):
+                return ""
+        return str(cand_dir)
+    except Exception:
+        return ""
+
+
+def _get_in_memory_fallback(db_path: Path) -> _InMemoryMindboardFallback:
+    key = os.path.normcase(str(db_path))
+    with _IN_MEMORY_FALLBACK_LOCK:
+        fb = _IN_MEMORY_FALLBACK_STORES.get(key)
+        if fb is None:
+            fb = _InMemoryMindboardFallback()
+            _IN_MEMORY_FALLBACK_STORES[key] = fb
+        return fb
+
+
+def mint_and_register_session(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    prefix: str = "sid",
+    custom_label: str = "",
+    default_cwd: str = "",
+    locked_roots: Optional[Sequence[Union[str, Path]]] = None,
+    lock_mode: str = "unlocked",
+    max_tier: str = _DEFAULT_MAX_TIER,
+    allow_native_shell: bool = True,
+    issued_by: str = "server_minted",
+    new_session_permission: str = "inherit",
+    guard: Optional[WorkspaceGuard] = None,
+    session_id: Optional[str] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Mint a high-entropy short session token (`sid-<6hex>`) and immediately persist its
+    initial security/lock profile into `sessions` (with automatic `max_tier='readonly'`
+    enforcement when `issued_by=='server_minted'` and `new_session_permission=='readonly'`).
+    """
+    clean_lm, _, clean_ib, clean_nsp = _validate_session_policy_enums(
+        lock_mode=lock_mode,
+        issued_by=issued_by,
+        new_session_permission=new_session_permission,
+    )
+    assert clean_lm is not None and clean_ib is not None and clean_nsp is not None
+    if clean_ib == "server_minted" and clean_nsp == "readonly" and max_tier is _DEFAULT_MAX_TIER:
+        eff_max_tier = "readonly"
+    else:
+        _, validated_mt, _, _ = _validate_session_policy_enums(max_tier=str(max_tier))
+        assert validated_mt is not None
+        eff_max_tier = validated_mt
+
+    norm_cwd, norm_roots = _normalize_and_normalize_pair(default_cwd, locked_roots, guard)
+    clean_pfx = re.sub(r"[^A-Za-z0-9_]", "", str(prefix or "sid").strip())[:16] or "sid"
+    clean_lbl = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS]
+    allow_shell_int = 1 if bool(allow_native_shell) else 0
+
+    explicit_sid = ""
+    if session_id is not None and str(session_id).strip() and str(session_id).strip().lower() != "new":
+        explicit_sid, _, sid_err = normalize_session_id(session_id, allow_new=False)
+        if sid_err:
+            raise SessionPolicyError(sid_err)
+
+    primary_db, _ = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path,
+    )
+
+    try:
+        conn = _open_mindboard_conn(primary_db)
+    except sqlite3.Error:
+        return _get_in_memory_fallback(primary_db).mint_and_register_session(
+            prefix=prefix,
+            custom_label=custom_label,
+            default_cwd=default_cwd,
+            locked_roots=locked_roots,
+            lock_mode=lock_mode,
+            max_tier=max_tier,
+            allow_native_shell=allow_native_shell,
+            issued_by=issued_by,
+            new_session_permission=new_session_permission,
+            guard=guard,
+            session_id=session_id,
+        )
+
+    now = time.time()
+    try:
+        _begin_immediate(conn)
+        try:
+            if explicit_sid:
+                sid = explicit_sid
+                exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+                if exists is not None:
+                    raise SessionPolicyError(f"Session `{sid}` already exists; use `update_session_lock_policy` to modify it.")
+            else:
+                sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+                for _ in range(16):
+                    dup = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+                    if dup is None:
+                        break
+                    sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, title, initial_scope, current_scope, scope_history_json,
+                    status, retention, thought, associations, assumptions,
+                    open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                    scope_locked, rev, created_at, updated_at,
+                    issued_by, custom_label, default_cwd, locked_roots_json,
+                    lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
+                ) VALUES (?, ?, '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '');
+                """,
+                (
+                    sid,
+                    clean_lbl,
+                    now,
+                    now,
+                    clean_ib,
+                    clean_lbl,
+                    norm_cwd,
+                    json.dumps(norm_roots, ensure_ascii=False),
+                    clean_lm,
+                    eff_max_tier,
+                    allow_shell_int,
+                ),
+            )
+            saved_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            conn.execute("COMMIT;")
+        except Exception:
+            _safe_rollback(conn)
+            raise
+    finally:
+        conn.close()
+
+    return _session_row_to_summary_dict(saved_row)
+
+
+def get_session_security_profile(
+    state_root: Optional[Union[Path, str]],
+    session_id: str,
+    *,
+    workspace_root: Optional[Union[Path, str]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Look up `session_id` in the Mindboard session ledger and return its security/lock profile
+    (or `None` if unknown/unregistered).
+    """
+    sid, _, sid_err = normalize_session_id(session_id, allow_new=False)
+    if sid_err:
+        return None
+
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path,
+    )
+    for cand_db in cands:
+        mem_key = os.path.normcase(str(cand_db))
+        with _IN_MEMORY_FALLBACK_LOCK:
+            mem_fb = _IN_MEMORY_FALLBACK_STORES.get(mem_key)
+        if mem_fb is not None:
+            hit_mem = mem_fb.get_session_security_profile(sid)
+            if hit_mem is not None:
+                return hit_mem
+        if not cand_db.is_file():
+            continue
+        try:
+            conn = _open_mindboard_conn(cand_db)
+            try:
+                row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            finally:
+                conn.close()
+            if row is not None:
+                return _session_row_to_security_profile(row)
+        except sqlite3.Error:
+            continue
+
+    mem_primary = _IN_MEMORY_FALLBACK_STORES.get(os.path.normcase(str(primary_db)))
+    if mem_primary is not None:
+        return mem_primary.get_session_security_profile(sid)
+    return None
+
+
+def update_session_lock_policy(
+    state_root: Optional[Union[Path, str]],
+    session_id: str,
+    *,
+    custom_label: Optional[str] = None,
+    default_cwd: Optional[str] = None,
+    locked_roots: Optional[Sequence[Union[str, Path]]] = None,
+    lock_mode: Optional[str] = None,
+    max_tier: Optional[str] = None,
+    allow_native_shell: Optional[bool] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Update (or pre-create as `issued_by='human_preset'`) a session's directory lock mode,
+    locked roots, default cwd, label, max tier, or native shell permission.
+    Enforces strict path canonicalization and global `WorkspaceGuard` intersection.
+    """
+    sid, _, sid_err = normalize_session_id(session_id, allow_new=False)
+    if sid_err:
+        raise SessionPolicyError(sid_err)
+
+    clean_lm, clean_mt, _, _ = _validate_session_policy_enums(lock_mode=lock_mode, max_tier=max_tier)
+    norm_cwd, norm_roots = _normalize_and_validate_session_paths(
+        default_cwd=default_cwd,
+        locked_roots=locked_roots,
+        guard=guard,
+    )
+
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path,
+    )
+
+    target_dbs: List[Path] = []
+    for cand_db in cands:
+        if not cand_db.is_file():
+            continue
+        try:
+            conn_chk = _open_mindboard_conn(cand_db)
+            try:
+                found = conn_chk.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            finally:
+                conn_chk.close()
+            if found is not None:
+                target_dbs.append(cand_db)
+        except sqlite3.Error:
+            continue
+
+    if not target_dbs:
+        target_dbs = [primary_db]
+
+    latest_summary: Optional[Dict[str, Any]] = None
+    now = time.time()
+    for t_db in target_dbs:
+        try:
+            conn = _open_mindboard_conn(t_db)
+        except sqlite3.Error:
+            latest_summary = _get_in_memory_fallback(t_db).update_session_lock_policy(
+                sid,
+                custom_label=custom_label,
+                default_cwd=default_cwd,
+                locked_roots=locked_roots,
+                lock_mode=lock_mode,
+                max_tier=max_tier,
+                allow_native_shell=allow_native_shell,
+                guard=guard,
+            )
+            continue
+
+        try:
+            _begin_immediate(conn)
+            try:
+                existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+                if existing is None:
+                    init_lbl = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS] if custom_label is not None else ""
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            session_id, title, initial_scope, current_scope, scope_history_json,
+                            status, retention, thought, associations, assumptions,
+                            open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                            scope_locked, rev, created_at, updated_at,
+                            issued_by, custom_label, default_cwd, locked_roots_json,
+                            lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
+                        ) VALUES (?, ?, '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, 'human_preset', ?, ?, ?, ?, ?, ?, '', '');
+                        """,
+                        (
+                            sid,
+                            init_lbl,
+                            now,
+                            now,
+                            init_lbl,
+                            norm_cwd if norm_cwd is not None else "",
+                            json.dumps(norm_roots if norm_roots is not None else [], ensure_ascii=False),
+                            clean_lm if clean_lm is not None else "unlocked",
+                            clean_mt if clean_mt is not None else "inherit",
+                            (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else 1,
+                        ),
+                    )
+                else:
+                    cur_sec = _extract_session_security_fields(existing)
+                    eff_lbl = (
+                        _redact(str(custom_label).strip(), guard)[:MAX_TITLE_CHARS]
+                        if custom_label is not None
+                        else cur_sec["custom_label"]
+                    )
+                    cur_title = str(existing["title"] or "")
+                    eff_title = eff_lbl if (custom_label is not None and not cur_title) else cur_title
+                    eff_cwd = norm_cwd if norm_cwd is not None else cur_sec["default_cwd"]
+                    eff_roots = norm_roots if norm_roots is not None else cur_sec["locked_roots"]
+                    eff_lm = clean_lm if clean_lm is not None else cur_sec["lock_mode"]
+                    eff_mt = clean_mt if clean_mt is not None else cur_sec["max_tier"]
+                    eff_sh = (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else (1 if cur_sec["allow_native_shell"] else 0)
+                    conn.execute(
+                        """
+                        UPDATE sessions SET
+                            title = ?, custom_label = ?, default_cwd = ?, locked_roots_json = ?,
+                            lock_mode = ?, max_tier = ?, allow_native_shell = ?, updated_at = ?
+                        WHERE session_id = ?;
+                        """,
+                        (
+                            eff_title,
+                            eff_lbl,
+                            eff_cwd,
+                            json.dumps(eff_roots, ensure_ascii=False),
+                            eff_lm,
+                            eff_mt,
+                            eff_sh,
+                            now,
+                            sid,
+                        ),
+                    )
+                updated_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+                conn.execute("COMMIT;")
+                if latest_summary is None:
+                    latest_summary = _session_row_to_summary_dict(updated_row)
+            except Exception:
+                _safe_rollback(conn)
+                raise
+        finally:
+            conn.close()
+
+    assert latest_summary is not None
+    return latest_summary
+
+
+def record_session_tool_activity(
+    state_root: Optional[Union[Path, str]],
+    session_id: str,
+    *,
+    tool_name: str = "",
+    target_path: str = "",
+    auto_anchor_cwd: bool = True,
+    guard: Optional[WorkspaceGuard] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+) -> None:
+    """
+    Lightweight activity touch recording `last_tool`, `last_target_path`, and `updated_at`
+    for `session_id` (including sessions that never called `think`), and gently anchoring
+    `default_cwd` on first file/directory target when `default_cwd` is empty.
+    """
+    sid, _, sid_err = normalize_session_id(session_id, allow_new=False)
+    if sid_err:
+        return
+
+    clean_tool = str(tool_name or "").strip()[:80]
+    clean_target = _redact(str(target_path or "").strip(), guard)[:500]
+    anchor_dir = _infer_auto_anchor_cwd(target_path, guard=guard) if auto_anchor_cwd else ""
+
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path,
+    )
+
+    target_db = primary_db
+    for cand_db in cands:
+        if not cand_db.is_file():
+            continue
+        try:
+            conn_chk = _open_mindboard_conn(cand_db)
+            try:
+                found = conn_chk.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            finally:
+                conn_chk.close()
+            if found is not None:
+                target_db = cand_db
+                break
+        except sqlite3.Error:
+            continue
+
+    try:
+        conn = _open_mindboard_conn(target_db)
+    except sqlite3.Error:
+        _get_in_memory_fallback(target_db).record_session_tool_activity(
+            sid,
+            tool_name=tool_name,
+            target_path=target_path,
+            auto_anchor_cwd=auto_anchor_cwd,
+            guard=guard,
+        )
+        return
+
+    now = time.time()
+    try:
+        _begin_immediate(conn)
+        try:
+            existing = conn.execute(
+                "SELECT default_cwd, last_tool, last_target_path FROM sessions WHERE session_id = ?;",
+                (sid,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, title, initial_scope, current_scope, scope_history_json,
+                        status, retention, thought, associations, assumptions,
+                        open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                        scope_locked, rev, created_at, updated_at,
+                        issued_by, custom_label, default_cwd, locked_roots_json,
+                        lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
+                    ) VALUES (?, '', '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, 'auto', '', ?, '[]', 'unlocked', 'inherit', 1, ?, ?);
+                    """,
+                    (sid, now, now, anchor_dir, clean_tool, clean_target),
+                )
+            else:
+                cur_dcwd = str(existing["default_cwd"] or "").strip()
+                eff_dcwd = anchor_dir if (auto_anchor_cwd and anchor_dir and not cur_dcwd) else cur_dcwd
+                eff_tool = clean_tool if clean_tool else str(existing["last_tool"] or "")
+                eff_target = clean_target if clean_target else str(existing["last_target_path"] or "")
+                conn.execute(
+                    """
+                    UPDATE sessions SET
+                        default_cwd = ?, last_tool = ?, last_target_path = ?, updated_at = ?
+                    WHERE session_id = ?;
+                    """,
+                    (eff_dcwd, eff_tool, eff_target, now, sid),
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            _safe_rollback(conn)
+            raise
+    finally:
+        conn.close()
+
+
+def get_mindboard_overview(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    workspace_root: Optional[Union[Path, str]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+    max_sessions: int = 50,
+    max_messages: int = 60,
+) -> Dict[str, Any]:
+    """
+    Return active/recent Mindboard sessions (including sessions that only called regular
+    file/exec tools without `think`), security/directory-lock attributes, and board messages.
+    """
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path,
+    )
+
+    sessions_by_id: Dict[str, Dict[str, Any]] = {}
+    recent_tools_map: Dict[str, List[Any]] = {}
+    messages_out: List[Dict[str, Any]] = []
+
+    scan_dbs: List[Path] = [primary_db]
+    for c_db in cands[1:]:
+        if c_db.parent.name.lower() == "mindboard":
+            scan_dbs.append(c_db)
+        elif workspace_root is None and guard is None and db_path is None:
+            scan_dbs.append(c_db)
+
+    for idx_db, s_db in enumerate(scan_dbs):
+        mem_fb = _IN_MEMORY_FALLBACK_STORES.get(os.path.normcase(str(s_db)))
+        if mem_fb is not None:
+            mem_ov = mem_fb.get_mindboard_overview(max_sessions=max_sessions, max_messages=max_messages)
+            for ms in mem_ov.get("sessions", []):
+                ms_id = str(ms.get("session_id") or "")
+                if ms_id and ms_id not in sessions_by_id:
+                    sessions_by_id[ms_id] = ms
+        if not s_db.is_file():
+            continue
+        try:
+            conn = _open_mindboard_conn(s_db)
+            try:
+                s_rows = conn.execute(
+                    "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?;",
+                    (int(max_sessions),),
+                ).fetchall()
+                c_rows = conn.execute(
+                    "SELECT session_id, recent_tools_json, last_seen_at FROM delivery_cursors ORDER BY last_seen_at DESC LIMIT 100;"
+                ).fetchall()
+                m_rows = (
+                    conn.execute("SELECT * FROM board_messages ORDER BY seq DESC LIMIT ?;", (int(max_messages),)).fetchall()
+                    if idx_db == 0
+                    else []
+                )
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+
+        for sr in s_rows:
+            sid_k = str(sr["session_id"])
+            cand_summary = _session_row_to_summary_dict(sr)
+            prev = sessions_by_id.get(sid_k)
+            if prev is None or float(cand_summary.get("updated_at") or 0.0) > float(prev.get("updated_at") or 0.0):
+                sessions_by_id[sid_k] = cand_summary
+
+        for cr in c_rows:
+            csid = str(cr["session_id"])
+            rt_list = _loads_list(cr["recent_tools_json"])
+            if csid not in recent_tools_map and rt_list:
+                recent_tools_map[csid] = rt_list
+            if csid and csid not in sessions_by_id:
+                sessions_by_id[csid] = _cursor_row_to_synthetic_session_dict(cr, full=False)
+            elif csid in sessions_by_id and rt_list:
+                cur_doc = sessions_by_id[csid]
+                if not cur_doc.get("last_tool") and isinstance(rt_list[-1], dict):
+                    cur_doc["last_tool"] = str(rt_list[-1].get("tool") or "")
+                    cur_doc["last_target_path"] = str(rt_list[-1].get("target") or "")
+
+        if idx_db == 0:
+            messages_out = [_msg_row_to_dict(r, wrap_untrusted=False) for r in m_rows]
+
+    ordered_sessions = sorted(
+        sessions_by_id.values(),
+        key=lambda d: float(d.get("updated_at") or 0.0),
+        reverse=True,
+    )[: max(1, int(max_sessions))]
+
+    return {
+        "ok": True,
+        "generated_iso": _utc_iso(),
+        "db_path": str(primary_db),
+        "sessions": ordered_sessions,
+        "active_sessions": [s for s in ordered_sessions if s.get("status") not in ("done", "archived")],
+        "messages": messages_out,
+        "recent_tools_by_session": recent_tools_map,
+    }
+
+
 def export_mindboard_snapshot(db_path: Path, *, max_sessions: int = 50, max_messages: int = 60) -> Dict[str, Any]:
     """Export compact JSON snapshot of `sessions` and `board_messages` for cross-node view mirroring."""
     eff_db = Path(db_path).expanduser().resolve()
@@ -1733,15 +2917,28 @@ def export_mindboard_snapshot(db_path: Path, *, max_sessions: int = 50, max_mess
     try:
         s_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?;", (int(max_sessions),)).fetchall()
         m_rows = conn.execute("SELECT * FROM board_messages ORDER BY seq DESC LIMIT ?;", (int(max_messages),)).fetchall()
-        c_rows = conn.execute("SELECT session_id, recent_tools_json FROM delivery_cursors LIMIT 100;").fetchall()
+        c_rows = conn.execute("SELECT session_id, recent_tools_json, last_seen_at FROM delivery_cursors ORDER BY last_seen_at DESC LIMIT 100;").fetchall()
     finally:
         conn.close()
+
+    sessions_list: List[Dict[str, Any]] = [_session_row_to_full_dict(r, include_scope_history=True) for r in s_rows]
+    seen_sids = {str(s.get("session_id") or "") for s in sessions_list}
+    tools_by_sid: Dict[str, List[Any]] = {}
+    for cr in c_rows:
+        csid = str(cr["session_id"])
+        rt_l = _loads_list(cr["recent_tools_json"])
+        tools_by_sid[csid] = rt_l
+        if csid and csid not in seen_sids:
+            seen_sids.add(csid)
+            sessions_list.append(_cursor_row_to_synthetic_session_dict(cr, full=True))
+
+    sessions_list.sort(key=lambda d: float(d.get("updated_at") or 0.0), reverse=True)
     return {
         "ok": True,
         "generated_iso": _utc_iso(),
-        "sessions": [_session_row_to_full_dict(r, include_scope_history=True) for r in s_rows],
+        "sessions": sessions_list[: max(1, int(max_sessions))],
         "messages": [_msg_row_to_dict(r, wrap_untrusted=False) for r in m_rows],
-        "recent_tools_by_session": {str(r["session_id"]): _loads_list(r["recent_tools_json"]) for r in c_rows},
+        "recent_tools_by_session": tools_by_sid,
     }
 
 
@@ -1778,7 +2975,7 @@ def render_snapshot_to_views_dir(snapshot: Dict[str, Any], views_dir: Path) -> i
         isc = _escape_md_cell(str(s_doc.get("initial_scope") or ""), 80)
         csc = _escape_md_cell(str(s_doc.get("current_scope") or ""), 80)
         sc_disp = f"{isc} -> {csc}" if (isc and isc != csc) else (csc or isc or "-")
-        ttl = _escape_md_cell(str(s_doc.get("title") or "-"), 50)
+        ttl = _escape_md_cell(str(s_doc.get("title") or s_doc.get("custom_label") or "-"), 50)
         ov_lines.append(
             f"| `{s_doc.get('session_id', '')}` | {ttl} | `{s_doc.get('status', '')}` | {sc_disp} | {s_doc.get('open_questions_count', 0)} | {s_doc.get('rev', 1)} | `{s_doc.get('updated_iso', '')}` |"
         )
@@ -1808,20 +3005,31 @@ __all__ = [
     "MINDBOARD_INSTRUCTIONS_MODES",
     "MINDBOARD_ISOLATION_MODES",
     "MINDBOARD_MODES",
+    "MINDBOARD_NEW_SESSION_PERMISSIONS",
     "MINDBOARD_PIGGYBACK_MODES",
     "MINDBOARD_SCOPE_GUARDS",
     "MINDBOARD_SESSION_ID_POLICIES",
     "PIGGYBACK_MODES",
     "SCOPE_GUARD_MODES",
     "SESSION_ID_POLICIES",
+    "SESSION_ISSUED_BY_MODES",
+    "SESSION_LOCK_MODES",
+    "SESSION_MAX_TIERS",
+    "SessionPolicyError",
+    "_InMemoryMindboardFallback",
+    "_session_row_to_summary_dict",
     "attach_sideband_fields_to_result",
     "collect_sideband_piggyback",
     "export_mindboard_snapshot",
     "extract_usable_caller_id",
+    "get_mindboard_overview",
+    "get_session_security_profile",
     "ingest_human_outbox",
+    "mint_and_register_session",
     "mint_session_id",
     "normalize_session_id",
     "post_human_annotation",
+    "record_session_tool_activity",
     "refresh_mindboard_views",
     "render_session_markdown",
     "render_snapshot_to_views_dir",
@@ -1831,4 +3039,5 @@ __all__ = [
     "run_think",
     "safe_view_filename",
     "unlock_session_scope",
+    "update_session_lock_policy",
 ]

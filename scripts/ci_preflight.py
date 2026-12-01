@@ -236,7 +236,7 @@ def select_impacted_test_files(changed_paths: Iterable[str], root: Path = REPO_R
                 _add("tests/test_ai_accessible_tutorials.py")
         elif (
             rel.startswith(("docs/", "host_skills/", "assets/", "scripts/"))
-            or rel in ("README.md", "README_EN.md", "AGENTS.md")
+            or rel in ("README.md", "README_CN.md", "README_EN.md", "COMPATIBILITY.md", "AGENTS.md")
         ):
             _add("tests/test_ai_accessible_tutorials.py", "tests/test_release_security_gates.py", "tests/test_s5_packs_and_release.py")
 

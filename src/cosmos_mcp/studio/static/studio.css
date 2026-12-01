@@ -5840,6 +5840,16 @@ html[data-theme="dark"] .conn-check-pill.is-skipped {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.mb-policy-seg-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 960px) {
+  .mb-policy-seg-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .mb-inline-num-row {
   display: flex;
   align-items: center;
@@ -5980,6 +5990,85 @@ html[data-theme="dark"] .conn-check-pill.is-skipped {
   color: var(--edit-text);
 }
 
+.mb-lock-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+}
+
+.mb-lock-pill.is-fence {
+  background: var(--edit-bg);
+  color: var(--edit-text);
+}
+
+.mb-lock-pill.is-jail {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.mb-lock-pill.is-ro {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.mb-session-activity {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.mb-session-lock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--v3-hairline);
+  flex-wrap: wrap;
+}
+
+.mb-lock-label-input {
+  flex: 0 1 136px;
+  min-width: 108px;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.mb-lock-mode-select {
+  flex: 0 1 178px;
+  min-width: 136px;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.mb-lock-ws-select {
+  flex: 0 1 156px;
+  min-width: 120px;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.mb-lock-root-input {
+  flex: 1 1 200px;
+  min-width: 140px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.ws-actions {
+  flex-wrap: wrap;
+}
+
 .mb-q-count {
   font-size: 11.5px;
   font-weight: 600;
@@ -6066,8 +6155,16 @@ html[data-theme="dark"] .conn-check-pill.is-skipped {
 
 @media (max-width: 680px) {
   .mb-policy-seg,
-  .mb-policy-seg-2 {
+  .mb-policy-seg-2,
+  .mb-policy-seg-4 {
     grid-template-columns: 1fr;
+  }
+
+  .mb-session-lock-bar > .flex-input,
+  .mb-session-lock-bar > .btn {
+    flex: 1 1 100%;
+    min-width: 0;
+    width: 100%;
   }
 
   .mb-inline-num-row {

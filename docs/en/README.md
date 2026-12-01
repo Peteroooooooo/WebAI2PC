@@ -1,13 +1,18 @@
 # WebAI2PC Documentation Hub
 
-**English** | [简体中文](../README.md) · [Back to README_EN](../../README_EN.md) · [Releases](https://github.com/cosmosomo/WebAI2PC/releases)
+**[English Home (`README.md`)](../../README.md)** · **[简体中文首页 (`README_CN.md`)](../../README_CN.md)** · **[中文文档 (`../README.md`)](../README.md)** · **[Compatibility Matrix (`COMPATIBILITY.md`)](../../COMPATIBILITY.md)** · **[Releases](https://github.com/cosmosomo/WebAI2PC/releases)**
 
-This directory hosts **WebAI2PC**'s step-by-step tutorials, connection architecture diagrams, safety guardrails, and built-in tool references.
+This directory hosts **WebAI2PC**'s step-by-step tutorials, search-intent topic guides, connection architecture diagrams, safety guardrails, and built-in tool references.
 
-## 1. Scenario-Based Tutorials
+## 1. Scenario-Based Tutorials & Topic Guides
 
-| Tutorial | Audience & Core Topics |
+| Guide | Audience & Core Topics |
 | :- | :- |
+| [How to Connect Gemini Web & Tasks to a Local PC](connect-gemini-web-to-windows-pc.md) | Personal Google Account eligibility, Windows zero-Python `win64-full.zip` launch, `MCP Server URL` binding, `Always allow` toggle, and mobile sync |
+| [ChatGPT Local File, Python & Office Access Guide](chatgpt-local-file-and-office-access.md) | Workspace `/mcp` vs Personal Plus/Pro `/mcp/readonly` ([RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707)), `Chat` vs `Work` mode quota split, and format-preserving `.docx` / `.xlsx` edits |
+| [Self-Hosted Remote MCP Server & OAuth 2.1 Guide](self-hosted-remote-mcp-server-oauth2-guide.md) | Stateless Streamable HTTP, OAuth 2.1 DCR + `PKCE S256`, OpenSSH `srv.us` vs Cloudflare Workers `443 WSS` vs Linux VPS Caddy `TLS 1.3` |
+| [Security Model & Per-Session Directory Confinement](security-oauth2-and-directory-confinement.md) | `/studio` loopback isolation, callback allowlists, `L1`–`L4` tiers, per-session `sid-xxxxxx` Write Fence / Full Jail, and `sandbox/` containers |
+| [WebAI2PC vs. CLI Coding Agents (`Claude Code`, `Gemini CLI`, `Codex CLI`)](webai2pc-vs-cli-agents.md) | Subscription reuse vs API billing, mobile & Scheduled Tasks, cloud Workspace fusion, and `AGENTS.md` / `CLAUDE.md` coexistence |
 | [01. Web Gemini & Mobile Remote Connection Guide](01_web_gemini_and_mobile.md) | Zero-CLI extract & launch, 3 independent gateway switches, Gemini Task Mode `Always allow` setup, and same-account mobile remote control |
 | [02. Web ChatGPT Workspace & Personal Read-Only Guide](02_web_chatgpt_workspace_and_readonly.md) | `Work` mode first-time assisted setup vs `Chat` mode zero-agent-quota daily execution, plus Workspace `/mcp` and Personal `/mcp/readonly` configuration |
 | [03. Cosmos Studio Console & Extension Packs Guide](03_studio_console_and_extensions.md) | Five console pages, 4 security tiers, parent read-only / child read-write directory layering, managed browser & desktop packs, Docker & Windows Sandbox |

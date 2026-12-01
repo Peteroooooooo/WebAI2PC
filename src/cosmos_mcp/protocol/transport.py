@@ -228,6 +228,7 @@ from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.proc import DEFAULT_PROCESS_MANAGER, ProcessManager, append_audit_log
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec, get_last_routed_node_id
 from cosmos_mcp.protocol.ergonomics import (
+    apply_dynamic_session_id_schema,
     is_mindboard_configured_or_available,
     resolve_effective_mindboard_policy,
 )
@@ -2162,13 +2163,17 @@ def create_lowlevel_mcp_server(
     active_sessions: "weakref.WeakSet[Any]" = weakref.WeakSet()
     session_loops: "weakref.WeakKeyDictionary[Any, asyncio.AbstractEventLoop]" = weakref.WeakKeyDictionary()
 
-    def _register_active_session(sess: Any) -> None:
+    def _register_active_session(sess: Any, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         if sess is None or not callable(getattr(sess, "send_tool_list_changed", None)):
             return
         with active_sessions_lock:
             active_sessions.add(sess)
-            with contextlib.suppress(RuntimeError, TypeError):
-                session_loops[sess] = asyncio.get_running_loop()
+            if loop is not None:
+                with contextlib.suppress(TypeError):
+                    session_loops[sess] = loop
+            else:
+                with contextlib.suppress(RuntimeError, TypeError):
+                    session_loops[sess] = asyncio.get_running_loop()
 
     def _capture_current_request_session() -> None:
         with contextlib.suppress(Exception):
@@ -2194,11 +2199,13 @@ def create_lowlevel_mcp_server(
     def _compute_tool_mode_signature() -> Tuple[str, Tuple[str, ...]]:
         mb_pol_now = resolve_effective_mindboard_policy(dispatcher.policy)
         mb_mode_now = str(mb_pol_now.get("mode") or "solo").strip().lower()
+        sid_pol_now = str(mb_pol_now.get("session_id_policy") or "auto").strip().lower()
+        req_sig = sid_pol_now if (mb_mode_now != "off" and sid_pol_now in ("required_fast", "strict")) else "optional"
         names_now = tuple(
             dispatcher.prefixed_name(sp.base_name)
             for sp in dispatcher.active_tool_specs(readonly_only=readonly_only)
         )
-        return mb_mode_now, names_now
+        return f"{mb_mode_now}:{req_sig}", names_now
 
     prev_sig_box: List[Tuple[str, Tuple[str, ...]]] = [_compute_tool_mode_signature()]
 
@@ -2265,13 +2272,12 @@ def create_lowlevel_mcp_server(
         tools_list: List[types.Tool] = []
         for sp in specs:
             schema = json.loads(json.dumps(sp.input_schema))
-            if mb_active and mb_mode == "off" and sp.base_name not in ("think", "blackboard"):
-                props_d = schema.get("properties")
-                if isinstance(props_d, dict) and "session_id" in props_d:
-                    props_d.pop("session_id", None)
-                req_l = schema.get("required")
-                if isinstance(req_l, list) and "session_id" in req_l:
-                    schema["required"] = [x for x in req_l if x != "session_id"]
+            schema = apply_dynamic_session_id_schema(
+                schema,
+                mb_active=mb_active,
+                mb_pol=mb_pol,
+                base_name=sp.base_name,
+            )
             if sp.base_name == "blackboard" and readonly_only and not ro_allow_post:
                 act_p_bb = (schema.get("properties") or {}).get(sp.action_param)
                 if isinstance(act_p_bb, dict):

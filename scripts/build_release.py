@@ -48,7 +48,9 @@ REQUIRED_ROOT_FILES: Tuple[str, ...] = (
     ".gitattributes",
     "pyproject.toml",
     "README.md",
+    "README_CN.md",
     "README_EN.md",
+    "COMPATIBILITY.md",
     "AGENTS.md",
     "PRIVACY.md",
     "PRIVACY_EN.md",
@@ -1611,7 +1613,9 @@ def run_release_checks(
             rel_arc
             in (
                 "README.md",
+                "README_CN.md",
                 "README_EN.md",
+                "COMPATIBILITY.md",
                 "PRIVACY_EN.md",
                 "SECURITY_EN.md",
                 "AGENTS.md",

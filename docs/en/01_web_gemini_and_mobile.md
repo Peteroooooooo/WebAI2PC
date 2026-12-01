@@ -6,8 +6,8 @@ This guide walks you through launching Cosmos MCP, enabling any of the 3 connect
 
 ## 1. Verify Host & Account Requirements Before Connecting
 
-1. **Web Google Gemini (Task Mode, including Android / iOS Mobile Gemini App)**:
-   - Requires an `18+` Google AI Pro or Ultra subscription account, or a Google Workspace account with custom connectors enabled (free personal Google accounts do not currently have access to the web custom connector entry).
+1. **Web Google Gemini (Task Mode, Scheduled Actions & Android / iOS Mobile Gemini App)**:
+   - Requires an eligible **personal Google Account** (`18+`, **Keep Activity / History enabled**, in supported rollout regions per [Google Help #17209137](https://support.google.com/gemini/answer/17209137?hl=en&co=GENIE.Platform%3DDesktop)); standard work/school Google Workspace accounts do not currently show the consumer `+ Custom` entry on `gemini.google.com` and instead connect via [Gemini Enterprise Custom MCP data stores](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/custom-mcp-server/set-up-custom-mcp-server).
    - Bind the primary endpoint `https://<domain>/mcp`. Once bound on your computer, the mobile Gemini App signed in to the same Google account syncs the connector automatically.
 2. **Web ChatGPT (Distinguishing First-Time Assisted Setup vs. Daily `Chat` / `Work` Split)**:
    - **Workspace Accounts (Team / Business / Enterprise / Edu)**: Bind the primary endpoint `https://<domain>/mcp` to access all 16 read/write and windowless command execution tools.

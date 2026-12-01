@@ -881,26 +881,38 @@ def test_session_id_policies_l1_and_readonly_endpoint_gating(tmp_path: Path) -> 
     )
     assert e_nudge2 is False and "_session_id_hint" not in r_nudge2
 
-    # 3) `strict`: mutating/exec/`post_board` without `session_id` fails fast with `ERR_SESSION_ID_REQUIRED` + `suggested_session_id`
+    # 3) `strict`: all tools without a registered `sid-xxxxxx` fail fast with `ERR_SESSION_ID_REQUIRED` + `sid-xxxxxx`
     _set_mindboard_policy(policy, {"session_id_policy": "strict"})
+    minted_sid = ""
     for tool_nm, args in (
         ("pc_write_file", {"path": str(ws_dir / "blocked.txt"), "content": "no_sid"}),
         ("pc_run_python", {"code": "print(1)"}),
         ("pc_blackboard", {"action": "post_board", "content": "missing sid post"}),
+        ("pc_code_intel", {"path": str(ws_dir), "action": "outline"}),
+        ("pc_manage_files", {"action": "list"}),
+        ("pc_think", {"session_id": "new", "scope": "Strict test scope"}),
     ):
         r_st, e_st = asyncio.run(disp.call_tool_raw(tool_nm, args))
         assert e_st is True, f"Expected strict block on {tool_nm}"
         assert r_st["error_code"] == "ERR_SESSION_ID_REQUIRED"
-        assert str(r_st["suggested_session_id"]).startswith("s-")
+        assert str(r_st["suggested_session_id"]).startswith("sid-")
+        assert r_st["assigned_session_id"] == r_st["suggested_session_id"]
+        minted_sid = str(r_st["assigned_session_id"])
 
-    # Read-only queries (`read_file`, `code_intel(outline)`, `manage_files(list)`, `blackboard(inspect_board)`, `think(new)`) pass in `strict`
-    r_ro_ci, e_ro_ci = asyncio.run(disp.call_tool_raw("pc_code_intel", {"path": str(ws_dir), "action": "outline"}))
+    # Once retried with the server-issued `sid-xxxxxx`, read-only, `think`, and write calls all succeed
+    r_ro_ci, e_ro_ci = asyncio.run(
+        disp.call_tool_raw("pc_code_intel", {"path": str(ws_dir), "action": "outline", "caller": minted_sid})
+    )
     assert e_ro_ci is False
-    r_ro_mf, e_ro_mf = asyncio.run(disp.call_tool_raw("pc_manage_files", {"action": "list"}))
+    r_ro_mf, e_ro_mf = asyncio.run(
+        disp.call_tool_raw("pc_manage_files", {"action": "list", "caller": minted_sid})
+    )
     assert e_ro_mf is False and r_ro_mf["ok"] is True
-    r_th, e_th = asyncio.run(disp.call_tool_raw("pc_think", {"session_id": "new", "scope": "Strict test scope"}))
+    r_th, e_th = asyncio.run(
+        disp.call_tool_raw("pc_think", {"caller": minted_sid, "scope": "Strict test scope"})
+    )
     assert e_th is False and r_th["ok"] is True
-    minted_sid = r_th["session_id"]
+    assert r_th["session_id"] == minted_sid
 
     r_st_ok, e_st_ok = asyncio.run(
         disp.call_tool_raw("pc_write_file", {"path": str(ws_dir / "allowed.txt"), "content": "ok\n", "session_id": minted_sid})

@@ -5,16 +5,30 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cosmos-mcp"
 version = "1.2.2"
-description = "Your AI. Your Computer. Your Capabilities. Safely connect Web Google Gemini (Task Mode) and Web ChatGPT to your personal computer."
+description = "Open-source self-hosted remote MCP gateway connecting Google Gemini Web, Tasks & ChatGPT to your local Windows, macOS & Linux PC over Streamable HTTP OAuth 2.1."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
 keywords = [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
+    "remote-mcp",
     "gemini",
+    "google-gemini",
+    "gemini-tasks",
     "chatgpt",
+    "computer-use",
+    "desktop-automation",
+    "local-agent",
+    "ai-agent",
+    "office-automation",
     "oauth2",
+    "streamable-http",
+    "self-hosted",
+    "windows",
+    "macos",
+    "linux",
     "workspace",
 ]
 classifiers = [
@@ -55,10 +69,11 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/cosmosomo/WebAI2PC"
 Repository = "https://github.com/cosmosomo/WebAI2PC"
-Documentation = "https://github.com/cosmosomo/WebAI2PC#readme"
+Documentation = "https://github.com/cosmosomo/WebAI2PC/tree/main/docs/en"
+Compatibility = "https://github.com/cosmosomo/WebAI2PC/blob/main/COMPATIBILITY.md"
 Issues = "https://github.com/cosmosomo/WebAI2PC/issues"
 Changelog = "https://github.com/cosmosomo/WebAI2PC/blob/main/CHANGELOG.md"
-Security = "https://github.com/cosmosomo/WebAI2PC/blob/main/SECURITY.md"
+Security = "https://github.com/cosmosomo/WebAI2PC/blob/main/SECURITY_EN.md"
 
 [project.optional-dependencies]
 docs = [

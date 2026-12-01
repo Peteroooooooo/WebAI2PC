@@ -42,7 +42,15 @@ from cosmos_mcp.core.fs_tx import check_office_or_os_file_lock
 from cosmos_mcp.core.guard import expand_env_and_tilde, redact_sensitive_output, strip_file_uri
 from cosmos_mcp.core.path_heal import heal_and_resolve_path, is_link_or_junction
 from cosmos_mcp.protocol.ergonomics import (
+    apply_dynamic_session_id_schema,
+    apply_fallback_session_cwd_anchor,
+    compat_get_session_security_profile,
+    compat_mint_and_register_session,
+    compat_record_session_tool_activity,
+    compat_session_confinement_scope,
+    is_dirty_session_placeholder,
     is_mindboard_configured_or_available,
+    prepend_top_session_fields,
     resolve_effective_mindboard_policy,
 )
 
@@ -1144,13 +1152,12 @@ class KernelDispatcher:
         tools_out: List[Dict[str, Any]] = []
         for sp in specs:
             schema = json.loads(json.dumps(sp.input_schema))
-            if mb_active and mb_mode == "off" and sp.base_name not in ("think", "blackboard"):
-                props_d = schema.get("properties")
-                if isinstance(props_d, dict) and "session_id" in props_d:
-                    props_d.pop("session_id", None)
-                req_l = schema.get("required")
-                if isinstance(req_l, list) and "session_id" in req_l:
-                    schema["required"] = [x for x in req_l if x != "session_id"]
+            schema = apply_dynamic_session_id_schema(
+                schema,
+                mb_active=mb_active,
+                mb_pol=mb_pol,
+                base_name=sp.base_name,
+            )
             if sp.base_name == "blackboard" and readonly_only and not ro_allow_post:
                 act_p_bb = (schema.get("properties") or {}).get(sp.action_param)
                 if isinstance(act_p_bb, dict):
@@ -1867,7 +1874,10 @@ class KernelDispatcher:
         norm_args.pop("target", None)
         explicit_session_id = str(norm_args.pop("session_id", "") or "").strip()
         explicit_ctx_rev = str(norm_args.pop("ctx_rev", "") or "").strip()
-        caller = str(norm_args.get("caller") or "").strip()
+        raw_caller = str(norm_args.get("caller") or "").strip()
+        caller = raw_caller or explicit_session_id
+        if caller and not raw_caller:
+            norm_args["caller"] = caller
         scope_fset = frozenset(str(s) for s in scopes) if scopes is not None else None
 
         notice = self.consume_policy_change_notice(session_hint=session_hint, caller=explicit_session_id or caller)
@@ -2060,85 +2070,311 @@ class KernelDispatcher:
             _LAST_ROUTED_NODE_ID.set(target_nid)
             return rem_res, rem_is_err
 
-        with self._lock:
-            hooks = list(self._hooks)
+        guard_obj = getattr(self.policy, "guard", None)
+        st_root = getattr(self.policy, "state_root", None) or (
+            guard_obj.effective_state_root() if guard_obj is not None else None
+        )
+        mb_active = is_mindboard_configured_or_available(self.policy)
+        mb_pol = resolve_effective_mindboard_policy(self.policy)
+        mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+        mb_iso = str(mb_pol.get("isolation") or "per_workspace").strip().lower()
+        sid_pol = str(mb_pol.get("session_id_policy") or "auto").strip().lower()
+        new_sess_perm = str(mb_pol.get("new_session_permission") or "inherit").strip().lower()
 
-        for hk in hooks:
-            short_circuit = hk.before_call(ctx)
-            if short_circuit is not None:
-                out_sc = self.rewrite_prefix_in_payload(short_circuit)
-                if notice is not None and isinstance(out_sc, dict):
-                    out_sc = {"_policy_change_notice": notice, **out_sc}
+        cand_tok = (ctx.caller or ctx.session_id or "").strip()
+        is_empty_tok = cand_tok == ""
+        is_new_tok = cand_tok.lower() == "new"
+        is_dirty_tok = (not is_empty_tok) and (not is_new_tok) and is_dirty_session_placeholder(cand_tok)
+
+        active_profile: Optional[Dict[str, Any]] = None
+        echo_top_fields: Dict[str, Any] = {}
+        setattr(ctx, "_session_handshake_handled", True)
+
+        if mb_active and mb_mode != "off" and sid_pol == "strict":
+            if not is_empty_tok and not is_new_tok and not is_dirty_tok:
+                active_profile = compat_get_session_security_profile(
+                    st_root, cand_tok, guard=guard_obj, isolation=mb_iso
+                )
+            if active_profile is None:
+                minted = compat_mint_and_register_session(
+                    st_root,
+                    prefix="sid",
+                    issued_by="server_minted",
+                    new_session_permission=new_sess_perm,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                sid = str(minted["session_id"])
+                strict_err: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_ID_REQUIRED",
+                    "tool": resolved_name,
+                    "assigned_session_id": sid,
+                    "suggested_session_id": sid,
+                    "error": (
+                        f"[SESSION_ID REQUIRED] (ERR_SESSION_ID_REQUIRED): Server assigned persistent session token "
+                        f"`{sid}` for this conversation. Retry `{resolved_name}` immediately with `caller='{sid}'`, "
+                        f"and pass `caller='{sid}'` unchanged on every subsequent tool call in this conversation."
+                    ),
+                }
+                strict_err = self.rewrite_prefix_in_payload(strict_err)
+                if notice is not None:
+                    strict_err = {"_policy_change_notice": notice, **strict_err}
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
-                is_err_sc = bool(isinstance(out_sc, dict) and out_sc.get("ok") is False)
                 self._emit_audit(
                     AuditEvent(
                         call_id=call_id,
                         ts=time.time(),
-                        caller=caller,
+                        caller=cand_tok,
                         tool=name,
                         resolved_tool=resolved_name,
                         base_name=base_name,
                         safety_band=spec.safety_band.value,
                         tier=self.policy.tier_key,
-                        ok=not is_err_sc,
+                        ok=False,
                         duration_ms=dur_ms,
-                        error=str(out_sc.get("error") or "") if isinstance(out_sc, dict) and is_err_sc else "",
-                        blocked_reason="hook_short_circuit" if is_err_sc else "",
-                        target_path=self._resolve_audit_target_path(base_name, norm_args, out_sc),
+                        error=str(strict_err.get("error") or ""),
+                        blocked_reason="session_id_required",
+                        target_path=self._resolve_audit_target_path(base_name, norm_args, strict_err),
                     )
                 )
-                return out_sc, is_err_sc
-
-        if base_name == "write_file" and (
-            norm_args.get("_legacy_disallow_overwrite") or norm_args.get("disallow_overwrite")
-        ) and str(norm_args.get("mode") or "overwrite") == "overwrite":
-            raw_target = str(norm_args.get("path") or "").strip()
-            if raw_target:
-                cand_p: Optional[Path] = None
-                guard_obj = getattr(self.policy, "guard", None)
-                if guard_obj is not None:
-                    try:
-                        r_heal = heal_and_resolve_path(
-                            raw_target,
-                            guard_obj,
-                            mode="write",
-                            must_exist=False,
-                            tool_name="write_file",
-                        )
-                        if r_heal.get("ok") and isinstance(r_heal.get("path"), Path):
-                            cand_p = r_heal["path"]
-                    except Exception:
-                        cand_p = None
-                raw_exp = Path(expand_env_and_tilde(raw_target)).expanduser()
-                if not raw_exp.is_absolute():
-                    ws_cands = list(getattr(self.policy, "workspace_roots", ()) or ())
-                    if not ws_cands and getattr(self.policy, "primary_workspace", None) is not None:
-                        ws_cands = [self.policy.primary_workspace]
-                    if cand_p is None or not (cand_p.exists() or is_link_or_junction(cand_p)):
-                        for ws_r in ws_cands:
-                            probe_p = (Path(ws_r) / raw_exp).resolve()
-                            if probe_p.exists() or is_link_or_junction(probe_p):
-                                cand_p = probe_p
-                                break
-                    if cand_p is None and ws_cands:
-                        cand_p = (Path(ws_cands[0]) / raw_exp).resolve()
-                elif cand_p is None:
-                    cand_p = raw_exp.resolve()
-                if cand_p is not None and self.policy.is_path_allowed(cand_p) and (
-                    cand_p.exists() or is_link_or_junction(cand_p)
-                ):
-                    ov_err: Dict[str, Any] = {
+                return strict_err, True
+            sid_ok = str(active_profile.get("session_id") or cand_tok)
+            echo_top_fields = {"session_id": sid_ok}
+        elif mb_active and mb_mode != "off" and sid_pol == "required_fast":
+            if is_empty_tok or is_new_tok:
+                active_profile = compat_mint_and_register_session(
+                    st_root,
+                    prefix="sid",
+                    issued_by="server_minted",
+                    new_session_permission=new_sess_perm,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                sid_fast = str(active_profile["session_id"])
+                echo_top_fields = {
+                    "assigned_session_id": sid_fast,
+                    "session_id": sid_fast,
+                    "_session_notice": (
+                        f"IMPORTANT: Server assigned persistent session token '{sid_fast}' to this chat. "
+                        f"You MUST pass caller='{sid_fast}' unchanged on EVERY subsequent tool call in this conversation."
+                    ),
+                }
+            else:
+                if not is_dirty_tok:
+                    active_profile = compat_get_session_security_profile(
+                        st_root, cand_tok, guard=guard_obj, isolation=mb_iso
+                    )
+                if active_profile is None:
+                    minted_f = compat_mint_and_register_session(
+                        st_root,
+                        prefix="sid",
+                        issued_by="server_minted",
+                        new_session_permission=new_sess_perm,
+                        guard=guard_obj,
+                        isolation=mb_iso,
+                    )
+                    sid_f = str(minted_f["session_id"])
+                    forged_err: Dict[str, Any] = {
                         "ok": False,
-                        "blocked_by_disallow_overwrite": True,
+                        "error_code": "ERR_SESSION_ID_REQUIRED",
                         "tool": resolved_name,
-                        "path": str(cand_p),
-                        "error": f"File already exists and overwrite=False: `{cand_p}`.",
+                        "invalid_caller": cand_tok,
+                        "assigned_session_id": sid_f,
+                        "suggested_session_id": sid_f,
+                        "error": (
+                            f"[SESSION_ID REQUIRED] (ERR_SESSION_ID_REQUIRED): Unrecognized or placeholder session token "
+                            f"`{cand_tok}` is not registered on this server. Server assigned persistent session token "
+                            f"`{sid_f}`; retry `{resolved_name}` immediately with `caller='{sid_f}'` and pass "
+                            f"`caller='{sid_f}'` unchanged on every subsequent tool call in this conversation."
+                        ),
                     }
-                    ov_err = self.rewrite_prefix_in_payload(ov_err)
+                    forged_err = self.rewrite_prefix_in_payload(forged_err)
                     if notice is not None:
-                        ov_err = {"_policy_change_notice": notice, **ov_err}
+                        forged_err = {"_policy_change_notice": notice, **forged_err}
                     dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                    self._emit_audit(
+                        AuditEvent(
+                            call_id=call_id,
+                            ts=time.time(),
+                            caller=cand_tok,
+                            tool=name,
+                            resolved_tool=resolved_name,
+                            base_name=base_name,
+                            safety_band=spec.safety_band.value,
+                            tier=self.policy.tier_key,
+                            ok=False,
+                            duration_ms=dur_ms,
+                            error=str(forged_err.get("error") or ""),
+                            blocked_reason="session_id_required",
+                            target_path=self._resolve_audit_target_path(base_name, norm_args, forged_err),
+                        )
+                    )
+                    return forged_err, True
+                sid_c = str(active_profile.get("session_id") or cand_tok)
+                echo_top_fields = {"session_id": sid_c}
+        else:
+            if not is_empty_tok and not is_new_tok and not is_dirty_tok:
+                active_profile = compat_get_session_security_profile(
+                    st_root, cand_tok, guard=guard_obj, isolation=mb_iso
+                )
+                if active_profile is not None:
+                    sid_auto = str(active_profile.get("session_id") or cand_tok)
+                    echo_top_fields = {"session_id": sid_auto}
+
+        if active_profile is not None:
+            eff_bound_sid = str(active_profile.get("session_id") or cand_tok)
+            caller = eff_bound_sid
+            ctx.caller = eff_bound_sid
+            ctx.session_id = eff_bound_sid
+            norm_args["caller"] = eff_bound_sid
+            explicit_session_id = eff_bound_sid
+
+            is_mixed_s = spec.base_name in MIXED_TOOL_READONLY_ACTIONS and spec.base_name != "blackboard"
+            if is_mixed_s:
+                is_ro_act_s, eff_act_s = is_mixed_tool_readonly_action(
+                    spec.base_name, norm_args, action_param=spec.action_param
+                )
+                if spec.base_name == "bg_command" and eff_act_s == "check_update":
+                    is_ro_act_s = True
+                is_mut_or_exec_s = not is_ro_act_s
+            elif spec.base_name == "blackboard":
+                bb_act_s = str(norm_args.get("action") or "").strip().lower()
+                is_mut_or_exec_s = bb_act_s == "post" or (
+                    bb_act_s == "post_board" and not bool(mb_pol.get("readonly_allow_post", True))
+                )
+            else:
+                is_mut_or_exec_s = spec.safety_band in (
+                    SafetyBand.WORKSPACE_WRITE,
+                    SafetyBand.WORKSPACE_EXEC,
+                    SafetyBand.HOST_ADMIN,
+                )
+
+            if str(active_profile.get("max_tier") or "inherit").strip().lower() == "readonly" and is_mut_or_exec_s:
+                ro_sess_err: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_READONLY_LOCKED",
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "tool": resolved_name,
+                    "session_id": eff_bound_sid,
+                    "error": (
+                        f"[SESSION READONLY LOCK] (ERR_SESSION_READONLY_LOCKED): Session `{eff_bound_sid}` is restricted "
+                        f"to read-only access; `{resolved_name}` write/execution is denied."
+                    ),
+                }
+                ro_sess_err = self.rewrite_prefix_in_payload(ro_sess_err)
+                if notice is not None:
+                    ro_sess_err = {"_policy_change_notice": notice, **ro_sess_err}
+                ro_sess_err = prepend_top_session_fields(ro_sess_err, echo_top_fields)
+                t_path_ro = self._resolve_audit_target_path(base_name, norm_args, ro_sess_err)
+                compat_record_session_tool_activity(
+                    st_root,
+                    eff_bound_sid,
+                    tool_name=resolved_name,
+                    target_path=t_path_ro,
+                    auto_anchor_cwd=False,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                self._emit_audit(
+                    AuditEvent(
+                        call_id=call_id,
+                        ts=time.time(),
+                        caller=eff_bound_sid,
+                        tool=name,
+                        resolved_tool=resolved_name,
+                        base_name=base_name,
+                        safety_band=spec.safety_band.value,
+                        tier=self.policy.tier_key,
+                        ok=False,
+                        duration_ms=dur_ms,
+                        error=str(ro_sess_err.get("error") or ""),
+                        blocked_reason="session_readonly_locked",
+                        target_path=t_path_ro,
+                    )
+                )
+                return ro_sess_err, True
+
+            bg_act_now = str(norm_args.get("action") or "list").strip().lower()
+            if not bool(active_profile.get("allow_native_shell", True)) and (
+                base_name == "run_command" or (base_name == "bg_command" and bg_act_now == "start")
+            ):
+                sh_sess_err: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_SHELL_DISABLED",
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "tool": resolved_name,
+                    "session_id": eff_bound_sid,
+                    "error": (
+                        f"[SESSION SHELL DISABLED] (ERR_SESSION_SHELL_DISABLED): Native shell execution "
+                        f"(`{resolved_name}`) is disabled for session `{eff_bound_sid}`."
+                    ),
+                }
+                sh_sess_err = self.rewrite_prefix_in_payload(sh_sess_err)
+                if notice is not None:
+                    sh_sess_err = {"_policy_change_notice": notice, **sh_sess_err}
+                sh_sess_err = prepend_top_session_fields(sh_sess_err, echo_top_fields)
+                t_path_sh = self._resolve_audit_target_path(base_name, norm_args, sh_sess_err)
+                compat_record_session_tool_activity(
+                    st_root,
+                    eff_bound_sid,
+                    tool_name=resolved_name,
+                    target_path=t_path_sh,
+                    auto_anchor_cwd=False,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                self._emit_audit(
+                    AuditEvent(
+                        call_id=call_id,
+                        ts=time.time(),
+                        caller=eff_bound_sid,
+                        tool=name,
+                        resolved_tool=resolved_name,
+                        base_name=base_name,
+                        safety_band=spec.safety_band.value,
+                        tier=self.policy.tier_key,
+                        ok=False,
+                        duration_ms=dur_ms,
+                        error=str(sh_sess_err.get("error") or ""),
+                        blocked_reason="session_shell_disabled",
+                        target_path=t_path_sh,
+                    )
+                )
+                return sh_sess_err, True
+
+            norm_args = apply_fallback_session_cwd_anchor(base_name, norm_args, active_profile)
+            ctx.arguments = norm_args
+
+        with self._lock:
+            hooks = list(self._hooks)
+
+        with compat_session_confinement_scope(active_profile, guard=guard_obj):
+            for hk in hooks:
+                short_circuit = hk.before_call(ctx)
+                if short_circuit is not None:
+                    out_sc = self.rewrite_prefix_in_payload(short_circuit)
+                    if notice is not None and isinstance(out_sc, dict):
+                        out_sc = {"_policy_change_notice": notice, **out_sc}
+                    if echo_top_fields:
+                        out_sc = prepend_top_session_fields(out_sc, echo_top_fields)
+                    dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                    is_err_sc = bool(isinstance(out_sc, dict) and out_sc.get("ok") is False)
+                    t_path_sc = self._resolve_audit_target_path(base_name, norm_args, out_sc)
+                    if active_profile is not None:
+                        compat_record_session_tool_activity(
+                            st_root,
+                            caller,
+                            tool_name=resolved_name,
+                            target_path=t_path_sc,
+                            auto_anchor_cwd=not is_err_sc,
+                            guard=guard_obj,
+                            isolation=mb_iso,
+                        )
                     self._emit_audit(
                         AuditEvent(
                             call_id=call_id,
@@ -2149,84 +2385,156 @@ class KernelDispatcher:
                             base_name=base_name,
                             safety_band=spec.safety_band.value,
                             tier=self.policy.tier_key,
-                            ok=False,
+                            ok=not is_err_sc,
                             duration_ms=dur_ms,
-                            error=str(ov_err.get("error") or ""),
-                            blocked_reason="disallow_overwrite",
-                            target_path=str(cand_p),
+                            error=str(out_sc.get("error") or "") if isinstance(out_sc, dict) and is_err_sc else "",
+                            blocked_reason="hook_short_circuit" if is_err_sc else "",
+                            target_path=t_path_sc,
                         )
                     )
-                    return ov_err, True
+                    return out_sc, is_err_sc
 
-        self._inflight_count += 1
-        caught_exc: Optional[BaseException] = None
-        result: Any = None
-        try:
-            handler_args = dict(norm_args)
-            try:
-                h_params = inspect.signature(spec.handler).parameters
-            except (TypeError, ValueError):
-                h_params = {}
-            if "session_id" in h_params and explicit_session_id:
-                handler_args["session_id"] = explicit_session_id
-            if "_matched_tool_alias" in h_params:
-                handler_args["_matched_tool_alias"] = matched_alias
-            if "_readonly_endpoint" in h_params:
-                handler_args["_readonly_endpoint"] = bool(readonly_only)
-            call_kwargs = self._filter_kwargs_for_handler(spec.handler, handler_args)
-            if inspect.iscoroutinefunction(spec.handler):
-                result = await spec.handler(**call_kwargs)
-            else:
-                maybe_coro = await asyncio.to_thread(spec.handler, **call_kwargs)
-                if inspect.isawaitable(maybe_coro):
-                    result = await maybe_coro
-                else:
-                    result = maybe_coro
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                raise
-            caught_exc = exc
-            raw_err = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, OSError) and (
-                isinstance(exc, PermissionError)
-                or getattr(exc, "winerror", None) in (32, 33)
-                or getattr(exc, "errno", None) in (13, 16)
-            ):
-                target_p = norm_args.get("path") or getattr(exc, "filename", None)
-                if target_p:
-                    try:
-                        cand_lock_p = Path(expand_env_and_tilde(str(target_p))).expanduser()
-                        if not cand_lock_p.is_absolute():
-                            cand_lock_p = (self.policy.primary_workspace / cand_lock_p).resolve()
-                        lock_diag = check_office_or_os_file_lock(
-                            cand_lock_p,
-                            exc=exc,
-                            for_write=(spec.safety_band != SafetyBand.READONLY),
+            if base_name == "write_file" and (
+                norm_args.get("_legacy_disallow_overwrite") or norm_args.get("disallow_overwrite")
+            ) and str(norm_args.get("mode") or "overwrite") == "overwrite":
+                raw_target = str(norm_args.get("path") or "").strip()
+                if raw_target:
+                    cand_p: Optional[Path] = None
+                    if guard_obj is not None:
+                        try:
+                            r_heal = heal_and_resolve_path(
+                                raw_target,
+                                guard_obj,
+                                mode="write",
+                                must_exist=False,
+                                tool_name="write_file",
+                            )
+                            if r_heal.get("ok") and isinstance(r_heal.get("path"), Path):
+                                cand_p = r_heal["path"]
+                        except Exception:
+                            cand_p = None
+                    raw_exp = Path(expand_env_and_tilde(raw_target)).expanduser()
+                    if not raw_exp.is_absolute():
+                        ws_cands = list(getattr(self.policy, "workspace_roots", ()) or ())
+                        if not ws_cands and getattr(self.policy, "primary_workspace", None) is not None:
+                            ws_cands = [self.policy.primary_workspace]
+                        if cand_p is None or not (cand_p.exists() or is_link_or_junction(cand_p)):
+                            for ws_r in ws_cands:
+                                probe_p = (Path(ws_r) / raw_exp).resolve()
+                                if probe_p.exists() or is_link_or_junction(probe_p):
+                                    cand_p = probe_p
+                                    break
+                        if cand_p is None and ws_cands:
+                            cand_p = (Path(ws_cands[0]) / raw_exp).resolve()
+                    elif cand_p is None:
+                        cand_p = raw_exp.resolve()
+                    if cand_p is not None and self.policy.is_path_allowed(cand_p) and (
+                        cand_p.exists() or is_link_or_junction(cand_p)
+                    ):
+                        ov_err: Dict[str, Any] = {
+                            "ok": False,
+                            "blocked_by_disallow_overwrite": True,
+                            "tool": resolved_name,
+                            "path": str(cand_p),
+                            "error": f"File already exists and overwrite=False: `{cand_p}`.",
+                        }
+                        ov_err = self.rewrite_prefix_in_payload(ov_err)
+                        if notice is not None:
+                            ov_err = {"_policy_change_notice": notice, **ov_err}
+                        if echo_top_fields:
+                            ov_err = prepend_top_session_fields(ov_err, echo_top_fields)
+                        dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                        self._emit_audit(
+                            AuditEvent(
+                                call_id=call_id,
+                                ts=time.time(),
+                                caller=caller,
+                                tool=name,
+                                resolved_tool=resolved_name,
+                                base_name=base_name,
+                                safety_band=spec.safety_band.value,
+                                tier=self.policy.tier_key,
+                                ok=False,
+                                duration_ms=dur_ms,
+                                error=str(ov_err.get("error") or ""),
+                                blocked_reason="disallow_overwrite",
+                                target_path=str(cand_p),
+                            )
                         )
-                        if isinstance(lock_diag, dict) and lock_diag.get("error"):
-                            raw_err = f"{lock_diag['error']} ({raw_err})"
-                        elif isinstance(lock_diag, str) and lock_diag:
-                            raw_err = f"{lock_diag} ({raw_err})"
-                    except Exception:
-                        pass
-            result = {
-                "ok": False,
-                "tool": resolved_name,
-                "error": redact_sensitive_output(raw_err),
-            }
-        finally:
-            self._inflight_count = max(0, self._inflight_count - 1)
+                        return ov_err, True
 
-        dur_ms = round((time.monotonic() - t0) * 1000, 2)
-        for hk in hooks:
+            self._inflight_count += 1
+            caught_exc: Optional[BaseException] = None
+            result: Any = None
             try:
-                result = hk.after_call(ctx, result, caught_exc, dur_ms)
-            except Exception:
-                pass
+                handler_args = dict(norm_args)
+                try:
+                    h_params = inspect.signature(spec.handler).parameters
+                except (TypeError, ValueError):
+                    h_params = {}
+                eff_sid_for_handler = explicit_session_id or ctx.caller
+                if "session_id" in h_params and eff_sid_for_handler:
+                    handler_args["session_id"] = eff_sid_for_handler
+                if "_matched_tool_alias" in h_params:
+                    handler_args["_matched_tool_alias"] = matched_alias
+                if "_readonly_endpoint" in h_params:
+                    handler_args["_readonly_endpoint"] = bool(readonly_only)
+                call_kwargs = self._filter_kwargs_for_handler(spec.handler, handler_args)
+                if inspect.iscoroutinefunction(spec.handler):
+                    result = await spec.handler(**call_kwargs)
+                else:
+                    maybe_coro = await asyncio.to_thread(spec.handler, **call_kwargs)
+                    if inspect.isawaitable(maybe_coro):
+                        result = await maybe_coro
+                    else:
+                        result = maybe_coro
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise
+                caught_exc = exc
+                raw_err = f"{type(exc).__name__}: {exc}"
+                if isinstance(exc, OSError) and (
+                    isinstance(exc, PermissionError)
+                    or getattr(exc, "winerror", None) in (32, 33)
+                    or getattr(exc, "errno", None) in (13, 16)
+                ):
+                    target_p = norm_args.get("path") or getattr(exc, "filename", None)
+                    if target_p:
+                        try:
+                            cand_lock_p = Path(expand_env_and_tilde(str(target_p))).expanduser()
+                            if not cand_lock_p.is_absolute():
+                                cand_lock_p = (self.policy.primary_workspace / cand_lock_p).resolve()
+                            lock_diag = check_office_or_os_file_lock(
+                                cand_lock_p,
+                                exc=exc,
+                                for_write=(spec.safety_band != SafetyBand.READONLY),
+                            )
+                            if isinstance(lock_diag, dict) and lock_diag.get("error"):
+                                raw_err = f"{lock_diag['error']} ({raw_err})"
+                            elif isinstance(lock_diag, str) and lock_diag:
+                                raw_err = f"{lock_diag} ({raw_err})"
+                        except Exception:
+                            pass
+                result = {
+                    "ok": False,
+                    "tool": resolved_name,
+                    "error": redact_sensitive_output(raw_err),
+                }
+            finally:
+                self._inflight_count = max(0, self._inflight_count - 1)
+
+            dur_ms = round((time.monotonic() - t0) * 1000, 2)
+            for hk in hooks:
+                try:
+                    result = hk.after_call(ctx, result, caught_exc, dur_ms)
+                except Exception:
+                    pass
 
         result = self.rewrite_prefix_in_payload(result)
         if notice is not None and isinstance(result, dict):
             result = _prepend_policy_notice_preserving_rules_top(result, notice)
+        if echo_top_fields:
+            result = prepend_top_session_fields(result, echo_top_fields)
 
         is_error = caught_exc is not None or (isinstance(result, dict) and result.get("ok") is False)
         err_str = ""
@@ -2235,6 +2543,18 @@ class KernelDispatcher:
             err_str = redact_sensitive_output(str(result.get("error") or result.get("stderr") or ""))[:400]
             if result.get("blocked_by_guardrail"):
                 blocked_tag_end = "guardrail"
+
+        resolved_audit_target = self._resolve_audit_target_path(base_name, norm_args, result)
+        if active_profile is not None:
+            compat_record_session_tool_activity(
+                st_root,
+                caller,
+                tool_name=resolved_name,
+                target_path=resolved_audit_target,
+                auto_anchor_cwd=not is_error,
+                guard=guard_obj,
+                isolation=mb_iso,
+            )
 
         self._emit_audit(
             AuditEvent(
@@ -2250,7 +2570,7 @@ class KernelDispatcher:
                 duration_ms=dur_ms,
                 error=err_str,
                 blocked_reason=blocked_tag_end,
-                target_path=self._resolve_audit_target_path(base_name, norm_args, result),
+                target_path=resolved_audit_target,
             )
         )
         return result, is_error

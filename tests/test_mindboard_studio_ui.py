@@ -112,11 +112,12 @@ def test_mindboard_presets_six_dims_persistence_and_poll_symmetry(tmp_path: Path
         assert collab_doc["mindboard_policy"]["instructions_mode"] == "on_demand"
         assert collab_doc["state_revision"] != rev_after_off
 
-        # Step 3: Save full 6-dim + numeric + boolean policy & verify service.json + /api/studio/poll symmetry
+        # Step 3: Save full policy (including `new_session_permission`) & verify service.json + /api/studio/poll symmetry
         custom_policy = {
             "mode": "collab",
             "isolation": "global",
             "session_id_policy": "strict",
+            "new_session_permission": "inherit",
             "instructions_mode": "proactive",
             "piggyback_mode": "mindboard_only",
             "max_piggyback_chars": 8192,

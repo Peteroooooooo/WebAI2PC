@@ -38,9 +38,13 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 from cosmos_mcp.core.guard import (
     CREATE_NO_WINDOW,
     DEFAULT_GUARD,
+    ERR_SESSION_DIRECTORY_LOCKED,
+    ERR_SESSION_READONLY_LOCKED,
+    ERR_SESSION_SHELL_DISABLED,
     WorkspaceGuard,
     canonical_realpath,
     expand_env_and_tilde,
+    get_active_session_confinement,
     get_discovered_toolchain_dirs,
     get_stripped_host_path,
 )
@@ -1475,7 +1479,26 @@ def build_subprocess_env(
                     _env_set_ci(env, "PYTHONPATH", sep.join(cur_pp))
                     break
 
-    if enable_sandbox_hook is not None:
+    conf = get_active_session_confinement()
+    conf_sid = str((conf or {}).get("session_id") or "").strip()
+    conf_max_tier = str((conf or {}).get("max_tier") or "inherit").strip().lower()
+    conf_lock_mode = str((conf or {}).get("lock_mode") or "unlocked").strip().lower()
+    conf_locked_roots: List[Path] = [
+        canonical_realpath(r)
+        for r in ((conf or {}).get("locked_roots") or [])
+        if str(r).strip()
+    ]
+    has_sess_dir_lock = bool(
+        conf is not None
+        and conf_lock_mode in ("write_fence", "full_jail")
+        and conf_locked_roots
+    )
+    has_sess_ro_lock = bool(conf is not None and conf_max_tier == "readonly")
+    force_sess_hook = has_sess_dir_lock or has_sess_ro_lock
+
+    if force_sess_hook:
+        use_hook = True
+    elif enable_sandbox_hook is not None:
         use_hook = bool(enable_sandbox_hook)
     else:
         eff_guard_hook_fn = getattr(eff_guard, "_effective_enable_sandbox_hook", None)
@@ -1490,19 +1513,93 @@ def build_subprocess_env(
     scope_anchor = str(canonical_realpath(cwd)) if (cwd and str(cwd).strip()) else (
         str(eff_guard.workspace_roots[0]) if eff_guard.workspace_roots else ""
     )
-    eff_scope = f"{scope_anchor}|{session_scope}".strip("|") if (scope_anchor or session_scope) else ""
-    restrict_l3 = bool(use_hook and eff_guard.restrict_to_workspace and eff_guard.workspace_roots)
-    out_env = prepare_l3_sandbox_env(
-        env,
-        eff_guard.workspace_roots,
-        st_root,
-        readonly_workspace_roots=eff_guard.readonly_workspace_roots,
-        protect_host_credentials=getattr(eff_guard, "protect_host_credentials", True),
-        protect_dotenv_files=bool(getattr(eff_guard, "protect_dotenv_files", False) or eff_guard.tier == "L1"),
-        restrict_to_workspace=restrict_l3,
-        enable_audit_hook=use_hook,
-        session_scope=eff_scope,
-    )
+    sess_tag = f"sid:{conf_sid}" if conf_sid else ("sid:confined" if force_sess_hook else "")
+    eff_scope = "|".join(part for part in (scope_anchor, session_scope, sess_tag) if part)
+
+    if force_sess_hook:
+        global_ws = [canonical_realpath(w) for w in eff_guard.workspace_roots] if eff_guard.workspace_roots else []
+        if not global_ws:
+            if conf_locked_roots:
+                global_ws = list(conf_locked_roots)
+            elif cwd and str(cwd).strip():
+                global_ws = [canonical_realpath(cwd)]
+            else:
+                global_ws = [canonical_realpath(Path.home())]
+        global_ro = [canonical_realpath(r) for r in eff_guard.readonly_workspace_roots]
+        git_escape_ro: List[Path] = []
+        for lr in conf_locked_roots:
+            git_escape_ro.append(lr / ".git" / "hooks")
+            git_escape_ro.append(lr / ".git" / "config")
+
+        if has_sess_dir_lock and conf_lock_mode == "full_jail":
+            hook_ws_roots: Sequence[Union[str, Path]] = list(conf_locked_roots)
+            if has_sess_ro_lock:
+                hook_ro_roots: Sequence[Union[str, Path]] = [*conf_locked_roots, *git_escape_ro]
+            else:
+                ro_sub = [r for r in global_ro if _path_under_roots(r, conf_locked_roots)]
+                hook_ro_roots = [*ro_sub, *git_escape_ro]
+            restrict_l3 = True
+        elif has_sess_dir_lock and conf_lock_mode == "write_fence":
+            locked_keys = {_norm_dir_key(str(lr)) for lr in conf_locked_roots}
+            outer_ro: List[Path] = [w for w in global_ws if _norm_dir_key(str(w)) not in locked_keys]
+            if not eff_guard.restrict_to_workspace:
+                drive_anchors: List[Path] = []
+                for p_ref in [*conf_locked_roots, *([canonical_realpath(cwd)] if (cwd and str(cwd).strip()) else [])]:
+                    if p_ref.anchor:
+                        anc_p = Path(p_ref.anchor)
+                        if _norm_dir_key(str(anc_p)) not in locked_keys and anc_p not in drive_anchors:
+                            drive_anchors.append(anc_p)
+                outer_ro.extend(drive_anchors)
+            outer_ro.extend(global_ro)
+            outer_ro.extend(git_escape_ro)
+            if has_sess_ro_lock:
+                hook_ws_roots = [*conf_locked_roots, *outer_ro]
+                hook_ro_roots = [*conf_locked_roots, *outer_ro]
+            else:
+                hook_ws_roots = [*conf_locked_roots, *outer_ro]
+                hook_ro_roots = outer_ro
+            restrict_l3 = True
+        else:
+            ro_all = list(dict.fromkeys([*global_ws, *global_ro]))
+            if not eff_guard.restrict_to_workspace and cwd and str(cwd).strip():
+                cwd_anc = canonical_realpath(cwd)
+                if cwd_anc.anchor:
+                    anc_p = Path(cwd_anc.anchor)
+                    if anc_p not in ro_all:
+                        ro_all.append(anc_p)
+            hook_ws_roots = ro_all
+            hook_ro_roots = ro_all
+            restrict_l3 = True
+
+        out_env = prepare_l3_sandbox_env(
+            env,
+            hook_ws_roots,
+            st_root,
+            readonly_workspace_roots=hook_ro_roots,
+            protect_host_credentials=getattr(eff_guard, "protect_host_credentials", True),
+            protect_dotenv_files=bool(getattr(eff_guard, "protect_dotenv_files", False) or eff_guard.tier == "L1" or has_sess_ro_lock),
+            restrict_to_workspace=restrict_l3,
+            enable_audit_hook=True,
+            session_scope=eff_scope,
+        )
+        if has_sess_ro_lock:
+            out_env["COSMOS_L3_WORKSPACES"] = ""
+            out_env["LOCALPC_L3_WORKSPACE"] = ""
+            _env_pop_ci(out_env, "COSMOS_L3_ALLOW_TMP")
+            _env_pop_ci(out_env, "LOCALPC_L3_ALLOW_TMP")
+    else:
+        restrict_l3 = bool(use_hook and eff_guard.restrict_to_workspace and eff_guard.workspace_roots)
+        out_env = prepare_l3_sandbox_env(
+            env,
+            eff_guard.workspace_roots,
+            st_root,
+            readonly_workspace_roots=eff_guard.readonly_workspace_roots,
+            protect_host_credentials=getattr(eff_guard, "protect_host_credentials", True),
+            protect_dotenv_files=bool(getattr(eff_guard, "protect_dotenv_files", False) or eff_guard.tier == "L1"),
+            restrict_to_workspace=restrict_l3,
+            enable_audit_hook=use_hook,
+            session_scope=eff_scope,
+        )
 
     if eff_guard.restrict_to_workspace and eff_guard.workspace_roots and not restrict_l3:
         with contextlib.suppress(OSError):
@@ -1519,10 +1616,11 @@ def build_subprocess_env(
     if not (out_env.get("MPLCONFIGDIR") or "").strip():
         default_mpl = Path.home() / ".matplotlib"
         mpl_restricted = bool(
-            (eff_guard.restrict_to_workspace and eff_guard.workspace_roots and not _path_under_roots(default_mpl, eff_guard.workspace_roots))
+            force_sess_hook
+            or (eff_guard.restrict_to_workspace and eff_guard.workspace_roots and not _path_under_roots(default_mpl, eff_guard.workspace_roots))
             or not _is_dir_writable_or_creatable(default_mpl)
         )
-        if mpl_restricted:
+        if mpl_restricted and not has_sess_ro_lock:
             with contextlib.suppress(OSError):
                 mpl_dir = st_root / "state" / "tmp_l3_sandbox" / "mplconfig"
                 mpl_dir.mkdir(parents=True, exist_ok=True)
@@ -2266,13 +2364,59 @@ class ProcessManager:
                     pids.add(pid_b)
         return pids
 
+    def _session_anchor_dir(self, conf: Optional[Dict[str, Any]]) -> Optional[Path]:
+        if conf is None:
+            return None
+        lock_mode = str(conf.get("lock_mode") or "unlocked").strip().lower()
+        locked_roots = [canonical_realpath(r) for r in (conf.get("locked_roots") or []) if str(r).strip()]
+        raw_dcwd = str(conf.get("default_cwd") or "").strip()
+        if raw_dcwd:
+            dc_p = canonical_realpath(expand_env_and_tilde(raw_dcwd))
+            if dc_p.is_dir():
+                if lock_mode == "full_jail" and locked_roots:
+                    if _path_under_roots(dc_p, locked_roots):
+                        return dc_p
+                else:
+                    return dc_p
+        for lr in locked_roots:
+            if lr.is_dir():
+                return lr
+        return None
+
     def resolve_effective_cwd(self, cwd: Optional[Union[str, Path]]) -> str:
+        conf = get_active_session_confinement()
+        sess_anchor = self._session_anchor_dir(conf)
         raw_c = str(cwd or "").strip()
-        if raw_c:
-            return str(canonical_realpath(raw_c))
-        if self.guard.workspace_roots:
-            return str(self.guard.workspace_roots[0])
-        return str(canonical_realpath(Path.home()))
+        if not raw_c or raw_c == ".":
+            if sess_anchor is not None:
+                resolved = sess_anchor
+            elif self.guard.workspace_roots:
+                resolved = canonical_realpath(self.guard.workspace_roots[0])
+            else:
+                resolved = canonical_realpath(Path.home())
+        else:
+            exp_c = expand_env_and_tilde(raw_c)
+            p_c = Path(exp_c)
+            if not p_c.is_absolute():
+                base_anc = (
+                    sess_anchor
+                    if sess_anchor is not None
+                    else (self.guard.workspace_roots[0] if self.guard.workspace_roots else Path.home())
+                )
+                p_c = base_anc / p_c
+            resolved = canonical_realpath(p_c)
+
+        if conf is not None:
+            lock_mode = str(conf.get("lock_mode") or "unlocked").strip().lower()
+            locked_roots = [canonical_realpath(r) for r in (conf.get("locked_roots") or []) if str(r).strip()]
+            if lock_mode == "full_jail" and locked_roots and not _path_under_roots(resolved, locked_roots):
+                sid_disp = str(conf.get("session_id") or "current")
+                roots_disp = ", ".join(f"`{r}`" for r in locked_roots)
+                raise PermissionError(
+                    f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): Session `{sid_disp}` is strictly confined to "
+                    f"[{roots_disp}] (`lock_mode='full_jail'`); cwd `{resolved}` is outside locked directories."
+                )
+        return str(resolved)
 
     def _finalize_output(self, stdout_txt: str, stderr_txt: str, cwd: str, raw_clipped: bool) -> Dict[str, Any]:
         if len(stdout_txt) + len(stderr_txt) <= MAX_OUTPUT_CHARS and not raw_clipped:
@@ -2624,13 +2768,44 @@ class ProcessManager:
         if self.guard.tier in ("L1", "L2"):
             msg = f"[GUARD TIER POLICY]: Tier {self.guard.tier} prohibits subprocess execution (`execute_python_stdin`)."
             return {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": msg, "error": msg, "truncated": False}
-        eff_cwd = self.resolve_effective_cwd(cwd)
+        try:
+            eff_cwd = self.resolve_effective_cwd(cwd)
+        except PermissionError as exc:
+            err_msg = str(exc)
+            return {
+                "ok": False,
+                "blocked_by_guardrail": True,
+                "error_code": ERR_SESSION_DIRECTORY_LOCKED,
+                "exit_code": -403,
+                "duration_ms": 0,
+                "stdout": "",
+                "stderr": err_msg,
+                "error": err_msg,
+                "truncated": False,
+            }
         cwd_err = self.guard.check_path_access(eff_cwd, mode="read", tool_name="run_python")
         if cwd_err:
             return {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": cwd_err, "error": cwd_err, "truncated": False}
         blocked = self.guard.check_python_code_safety(code, cwd=eff_cwd)
         if blocked:
-            return {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": blocked, "error": blocked, "truncated": False}
+            err_code = (
+                ERR_SESSION_READONLY_LOCKED
+                if ERR_SESSION_READONLY_LOCKED in blocked
+                else (ERR_SESSION_DIRECTORY_LOCKED if ERR_SESSION_DIRECTORY_LOCKED in blocked else "")
+            )
+            out_blk: Dict[str, Any] = {
+                "ok": False,
+                "blocked_by_guardrail": True,
+                "exit_code": -403,
+                "duration_ms": 0,
+                "stdout": "",
+                "stderr": blocked,
+                "error": blocked,
+                "truncated": False,
+            }
+            if err_code:
+                out_blk["error_code"] = err_code
+            return out_blk
         if not Path(eff_cwd).is_dir():
             err_nf = f"cwd is not an existing directory: {eff_cwd}"
             return {"ok": False, "exit_code": -1, "duration_ms": 0, "stdout": "", "stderr": err_nf, "error": err_nf, "truncated": False}
@@ -2684,6 +2859,21 @@ class ProcessManager:
             enable_sandbox_hook=enable_sandbox_hook,
         )
         res["python_exe"] = py_bin or f"conda:{(conda_env or '').strip()}"
+        conf_post = get_active_session_confinement()
+        if not res.get("ok") and conf_post is not None:
+            stderr_s = str(res.get("stderr") or "")
+            if "[COSMOS L3 SANDBOX]" in stderr_s or "ERR_READONLY_WORKSPACE" in stderr_s or "ERR_WORKSPACE_BOUNDARY" in stderr_s:
+                post_mt = str(conf_post.get("max_tier") or "inherit").strip().lower()
+                if post_mt == "readonly":
+                    tag = f"[SESSION READONLY LOCK] ({ERR_SESSION_READONLY_LOCKED})"
+                    res["error_code"] = ERR_SESSION_READONLY_LOCKED
+                else:
+                    tag = f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED})"
+                    res["error_code"] = ERR_SESSION_DIRECTORY_LOCKED
+                res["blocked_by_guardrail"] = True
+                if tag not in stderr_s:
+                    res["stderr"] = f"{tag}: {stderr_s}".strip()
+                res["error"] = res["stderr"]
         return res
 
     async def execute(
@@ -2701,13 +2891,37 @@ class ProcessManager:
         if self.guard.tier in ("L1", "L2"):
             msg = f"[GUARD TIER POLICY]: Tier {self.guard.tier} prohibits shell command execution (`execute`)."
             return {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": msg, "error": msg, "truncated": False}
-        eff_cwd = self.resolve_effective_cwd(cwd)
+        conf_exec = get_active_session_confinement()
+        if conf_exec is not None:
+            sid_exec = str(conf_exec.get("session_id") or "current")
+            if str(conf_exec.get("max_tier") or "inherit").strip().lower() == "readonly":
+                msg_ro = (
+                    f"[SESSION READONLY LOCK] ({ERR_SESSION_READONLY_LOCKED}): Session `{sid_exec}` is under read-only protection; "
+                    "native shell execution is prohibited."
+                )
+                return {"ok": False, "blocked_by_guardrail": True, "error_code": ERR_SESSION_READONLY_LOCKED, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": msg_ro, "error": msg_ro, "truncated": False}
+            if not bool(conf_exec.get("allow_native_shell", True)):
+                msg_sh = (
+                    f"[SESSION SHELL DISABLED] ({ERR_SESSION_SHELL_DISABLED}): Native shell execution (`run_command`) is disabled "
+                    f"for session `{sid_exec}` (`allow_native_shell=false`); use file tools or audited `run_python` instead."
+                )
+                return {"ok": False, "blocked_by_guardrail": True, "error_code": ERR_SESSION_SHELL_DISABLED, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": msg_sh, "error": msg_sh, "truncated": False}
+        try:
+            eff_cwd = self.resolve_effective_cwd(cwd)
+        except PermissionError as exc:
+            err_msg = str(exc)
+            return {"ok": False, "blocked_by_guardrail": True, "error_code": ERR_SESSION_DIRECTORY_LOCKED, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": err_msg, "error": err_msg, "truncated": False}
         cwd_err = self.guard.check_path_access(eff_cwd, mode="read", tool_name="run_command")
         if cwd_err:
             return {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": cwd_err, "error": cwd_err, "truncated": False}
         blocked = self.guard.check_destructive_command(command, cwd=eff_cwd)
         if blocked:
-            return {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": blocked, "error": blocked, "truncated": False}
+            out_cmd_blk: Dict[str, Any] = {"ok": False, "blocked_by_guardrail": True, "exit_code": -403, "duration_ms": 0, "stdout": "", "stderr": blocked, "error": blocked, "truncated": False}
+            for ec_cand in (ERR_SESSION_SHELL_DISABLED, ERR_SESSION_READONLY_LOCKED, ERR_SESSION_DIRECTORY_LOCKED):
+                if ec_cand in blocked:
+                    out_cmd_blk["error_code"] = ec_cand
+                    break
+            return out_cmd_blk
         if not Path(eff_cwd).is_dir():
             err_nf = f"cwd is not an existing directory: {eff_cwd}"
             return {"ok": False, "exit_code": -1, "duration_ms": 0, "stdout": "", "stderr": err_nf, "error": err_nf, "truncated": False}
@@ -2789,16 +3003,39 @@ class ProcessManager:
             if self.guard.tier in ("L1", "L2"):
                 msg = f"[GUARD TIER POLICY]: Tier {self.guard.tier} prohibits starting background commands."
                 return {"ok": False, "blocked_by_guardrail": True, "error": msg}
+            conf_bg = get_active_session_confinement()
+            if conf_bg is not None:
+                sid_bg = str(conf_bg.get("session_id") or "current")
+                if str(conf_bg.get("max_tier") or "inherit").strip().lower() == "readonly":
+                    msg_bg_ro = (
+                        f"[SESSION READONLY LOCK] ({ERR_SESSION_READONLY_LOCKED}): Session `{sid_bg}` is under read-only protection; "
+                        "starting background commands is prohibited."
+                    )
+                    return {"ok": False, "blocked_by_guardrail": True, "error_code": ERR_SESSION_READONLY_LOCKED, "error": msg_bg_ro}
+                if not bool(conf_bg.get("allow_native_shell", True)):
+                    msg_bg_sh = (
+                        f"[SESSION SHELL DISABLED] ({ERR_SESSION_SHELL_DISABLED}): Native shell execution (`bg_command`) is disabled "
+                        f"for session `{sid_bg}` (`allow_native_shell=false`)."
+                    )
+                    return {"ok": False, "blocked_by_guardrail": True, "error_code": ERR_SESSION_SHELL_DISABLED, "error": msg_bg_sh}
             cmd_clean = (command or "").strip()
             if not cmd_clean:
                 return {"ok": False, "error": "command is required when action='start'"}
-            eff_cwd = self.resolve_effective_cwd(cwd)
+            try:
+                eff_cwd = self.resolve_effective_cwd(cwd)
+            except PermissionError as exc:
+                return {"ok": False, "blocked_by_guardrail": True, "error_code": ERR_SESSION_DIRECTORY_LOCKED, "error": str(exc)}
             cwd_err = self.guard.check_path_access(eff_cwd, mode="read", tool_name="bg_command")
             if cwd_err:
                 return {"ok": False, "blocked_by_guardrail": True, "error": cwd_err}
             blocked = self.guard.check_destructive_command(cmd_clean, cwd=eff_cwd)
             if blocked:
-                return {"ok": False, "blocked_by_guardrail": True, "error": blocked}
+                out_bg_blk: Dict[str, Any] = {"ok": False, "blocked_by_guardrail": True, "error": blocked}
+                for ec_cand in (ERR_SESSION_SHELL_DISABLED, ERR_SESSION_READONLY_LOCKED, ERR_SESSION_DIRECTORY_LOCKED):
+                    if ec_cand in blocked:
+                        out_bg_blk["error_code"] = ec_cand
+                        break
+                return out_bg_blk
             if not Path(eff_cwd).is_dir():
                 return {"ok": False, "error": f"cwd is not an existing directory: {eff_cwd}"}
 
@@ -3303,11 +3540,25 @@ class ProcessManager:
 
         job = OwnedJobHandle(assign_win32_job_kill_on_close(proc.pid))
         try:
+            conf_probe = get_active_session_confinement()
+            probe_lock_mode = str((conf_probe or {}).get("lock_mode") or "unlocked").strip().lower()
+            probe_locked_roots = [
+                str(canonical_realpath(r))
+                for r in ((conf_probe or {}).get("locked_roots") or [])
+                if str(r).strip()
+            ]
+            if conf_probe is not None and probe_lock_mode == "full_jail" and probe_locked_roots:
+                eff_probe_ws = probe_locked_roots
+                eff_probe_restrict = True
+            else:
+                eff_probe_ws = [str(w) for w in self.guard.workspace_roots]
+                eff_probe_restrict = self.guard.restrict_to_workspace
+
             probe_input = json.dumps({
                 "proj": str(proj),
                 "code": python_code,
-                "ws_roots": [str(w) for w in self.guard.workspace_roots],
-                "restrict_ws": self.guard.restrict_to_workspace,
+                "ws_roots": eff_probe_ws,
+                "restrict_ws": eff_probe_restrict,
                 "read_blocked": list(self.guard._read_blocked_prefixes()),
                 "state_root": str(self.state_root),
                 "protect_host_credentials": bool(getattr(self.guard, "protect_host_credentials", True)),
@@ -3315,6 +3566,7 @@ class ProcessManager:
                     getattr(self.guard, "protect_dotenv_files", False)
                     or self.guard.tier == "L1"
                     or bool(_READONLY_CALL_CTX.get())
+                    or str((conf_probe or {}).get("max_tier") or "inherit").strip().lower() == "readonly"
                 ),
             })
             out, err = proc.communicate(input=probe_input, timeout=max(3, min(60, int(timeout_seconds))))

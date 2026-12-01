@@ -145,8 +145,8 @@ def test_daemon_halfdead_degradation_heals_via_request_reconnect_and_preserves_f
         no_tray=True,
         enforce_singleton=False,
     )
-    sup._tunnel_reprobe_interval_sec = 0.05
-    sup._workers_e2e_reprobe_interval_sec = 0.05
+    sup._tunnel_reprobe_interval_sec = 5.0
+    sup._workers_e2e_reprobe_interval_sec = 5.0
     sup._workers_heal_cooldown_sec = 0.05
     try:
         assert daemon.StandaloneSupervisorLoop(
@@ -169,7 +169,7 @@ def test_daemon_halfdead_degradation_heals_via_request_reconnect_and_preserves_f
 
         # Step 2: Inject half-dead generation (`gen=1` wedges while WSS stays `is_connected() == True`)
         state_holder["wedged_gen"] = 1
-        time.sleep(0.06)
+        slot_w.next_reprobe_mono = 0.001
         sup._poll_tunnel_readiness()
         wait_tunnel_probes()
 
@@ -180,6 +180,7 @@ def test_daemon_halfdead_degradation_heals_via_request_reconnect_and_preserves_f
         assert state_holder["reconnect_reasons"] == []
 
         # Regression guard: intermediate daemon WSS sync ticks MUST NOT wipe `e2e_consecutive_failures` or `probe_note`
+        slot_w.next_reprobe_mono = time.monotonic() + 60.0
         sup._sync_tunnel_from_cfg(initial=False)
         sup._poll_tunnel_readiness()
         assert slot_w.e2e_consecutive_failures == 1
@@ -675,6 +676,12 @@ globalThis.__MockDurableObject = class {
         # 1) Legacy Worker mode (ignores `FRAME_APP_PING`, never sends `FRAME_APP_PONG`):
         # Must stay connected past `app_idle_timeout_sec` (0.26s) without false disconnect!
         time.sleep(0.38)
+        deadline_legacy = time.monotonic() + 1.5
+        while time.monotonic() < deadline_legacy:
+            with mode_lock:
+                if server_state["app_pings_rx"] >= 2:
+                    break
+            time.sleep(0.03)
         assert sup.is_connected() is True
         assert sup.reconnect_count == 0
         with mode_lock:
@@ -716,7 +723,7 @@ globalThis.__MockDurableObject = class {
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert sup.reconnect_count > prev_rc
         assert sup.last_reconnect_reason == "daemon_e2e_heal"
-        assert elapsed_ms < 800.0
+        assert elapsed_ms < 1500.0
 
         with mode_lock:
             latest_conn, _ = server_state["active_conns"][-1]

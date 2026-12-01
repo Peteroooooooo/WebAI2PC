@@ -25,6 +25,7 @@ description: WebAI2PC (Cosmos MCP) 连接器宿主操作守则，适用于网页
 ### （1）单入口 `target="auto"` 跨机路由与工作区读写分层
 - **跨机路由参数**：当连接器挂载在 24 小时服务器主站并接入本地电脑子节点时，所有工具均支持 `target="auto"`（默认按目标路径自动发往服务器或对应本地电脑），也可显式传入 `target="local"`、`target="server"` 或节点名称；目标电脑离线时会返回 `ERR_NODE_OFFLINE`。
 - **四档安全模式与只读参考目录分层**：支持 `L3` 工作区内顺畅开发（默认）、`L4` 全盘顺畅开发（不限目录）、`L2` 仅改文件禁跑命令、`L1` 只读浏览模式；工作区支持单独添加只读参考目录，或将外层总目录设为只读浏览（`readonly_workspace_roots`）、内部子项目设为可读写（`workspace_roots`），按最长路径前缀匹配权限。对只读目录执行写入或删除会返回 `ERR_READONLY_WORKSPACE`。
+- **可配置持久会话令牌（`caller="sid-xxxxxx"`）与单会话目录围栏**：当本地控制台开启强制持久会话 ID（`required_fast` 首调零等待发号，或 `strict` 严格握手发号）时，所有工具的 `caller` 参数为必填：新对话首次调用且尚未获发令牌时传入 `caller="new"`，服务端签发唯一 `sid-xxxxxx` 后（`required_fast` 首调直接执行并在返回顶部注入 `assigned_session_id`，`strict` 返回 `ERR_SESSION_ID_REQUIRED` 引导立即重试），本对话后续每一次工具调用均须原样携带该 `caller="sid-xxxxxx"`（切勿自行编造 `'default'` 或 `'main'` 等占位词）。若用户在控制台为某会话配置了目录锁（`write_fence` 读放开·写锁死、`full_jail` 读写全锁死、`readonly` 仅只读或禁用原生 Shell），遇到 `ERR_SESSION_DIRECTORY_LOCKED`、`ERR_SESSION_READONLY_LOCKED` 或 `ERR_SESSION_SHELL_DISABLED` 时请直接如实向用户说明当前会话边界，不要换传新 ID 绕过限制。
 
 ### （2）先查后改：定位、读取、技能检索与批量探针（只读工具）
 - **环境与任务状态**：调用 `pc_get_status()` 查看系统信息、可读写与只读目录列表、工作区技能摘要、安全档位与活跃后台任务，也可传 `job_id` 与 `wait_seconds`（0 至 25 秒）等待后台任务。

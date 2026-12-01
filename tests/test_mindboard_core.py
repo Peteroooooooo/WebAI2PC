@@ -60,7 +60,7 @@ def test_default_mindboard_policy_aliases_and_persistence_migration(
 
     assert MINDBOARD_MODES == ("off", "solo", "collab")
     assert MINDBOARD_ISOLATION_MODES == ("per_workspace", "global")
-    assert MINDBOARD_SESSION_ID_POLICIES == ("auto", "nudge", "strict")
+    assert MINDBOARD_SESSION_ID_POLICIES == ("auto", "nudge", "required_fast", "strict")
     assert MINDBOARD_INSTRUCTIONS_MODES == ("off", "on_demand", "proactive")
     assert MINDBOARD_PIGGYBACK_MODES == ("all_tools", "mindboard_only", "off")
     assert MINDBOARD_SCOPE_GUARDS == ("record_only", "lock_initial")
@@ -69,6 +69,7 @@ def test_default_mindboard_policy_aliases_and_persistence_migration(
         "mode": "solo",
         "isolation": "per_workspace",
         "session_id_policy": "auto",
+        "new_session_permission": "inherit",
         "instructions_mode": "on_demand",
         "piggyback_mode": "all_tools",
         "max_piggyback_chars": 4000,

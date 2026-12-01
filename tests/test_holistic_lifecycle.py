@@ -353,7 +353,7 @@ def test_req5_worker_graceful_drain_completes_inflight_without_terminate_and_tim
         "from cosmos_mcp.launcher.app import create_standalone_app\n"
         f"app = create_standalone_app(state_dir={str(st_root)!r}, port={port}, workspace={str(ws_dir)!r}, tunnel_mode='local')\n"
         "async def _slow_op(request):\n"
-        "    await asyncio.sleep(0.5)\n"
+        "    await asyncio.sleep(0.65)\n"
         "    return JSONResponse({'ok': True, 'completed_inflight': True})\n"
         "app.router.routes.insert(0, Route('/slow_test_op', endpoint=_slow_op, methods=['GET']))\n"
         f"cfg = uvicorn.Config(app, host='127.0.0.1', port={port}, access_log=False, log_level='warning')\n"
@@ -416,16 +416,27 @@ def test_req5_worker_graceful_drain_completes_inflight_without_terminate_and_tim
 
         # Probe a second request right after drain flag is written (in parallel with `_terminate_current_server_child`)
         rejected_codes: List[int] = []
+        drain_flag_p = daemon.worker_drain_flag_path(st_root, proc.pid)
 
         def _probe_during_drain() -> None:
-            time.sleep(0.08)
-            try:
-                with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1.5) as r2:
-                    rejected_codes.append(int(r2.status))
-            except urllib.error.HTTPError as he:
-                rejected_codes.append(int(he.code))
-            except Exception:
-                pass
+            wait_dl = time.monotonic() + 1.5
+            while time.monotonic() < wait_dl and not drain_flag_p.exists():
+                time.sleep(0.015)
+            for _ in range(8):
+                if proc.poll() is not None:
+                    break
+                try:
+                    with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as r2:
+                        code = int(r2.status)
+                        rejected_codes.append(code)
+                except urllib.error.HTTPError as he:
+                    code = int(he.code)
+                    rejected_codes.append(code)
+                    if code == 503:
+                        break
+                except Exception:
+                    break
+                time.sleep(0.04)
 
         th_probe = threading.Thread(target=_probe_during_drain, daemon=True)
         th_probe.start()

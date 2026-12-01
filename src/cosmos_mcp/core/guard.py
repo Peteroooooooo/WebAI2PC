@@ -15,6 +15,7 @@ Pure Python >=3.9 standard-library implementation providing:
 from __future__ import annotations
 
 import ast
+import contextlib
 import contextvars
 import ctypes
 from datetime import datetime, timezone
@@ -27,11 +28,22 @@ import re
 import shutil
 import sys
 import tokenize
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 CREATE_NO_WINDOW: int = 0x08000000
 ERR_HUMAN_MODE_LOCKED = "ERR_HUMAN_MODE_LOCKED"
+ERR_SESSION_READONLY_LOCKED = "ERR_SESSION_READONLY_LOCKED"
+ERR_SESSION_DIRECTORY_LOCKED = "ERR_SESSION_DIRECTORY_LOCKED"
+ERR_SESSION_SHELL_DISABLED = "ERR_SESSION_SHELL_DISABLED"
+
+SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
+SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
+
 _READONLY_CALL_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar("cosmos_readonly_call_ctx", default=False)
+_ACTIVE_SESSION_CONFINEMENT: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "cosmos_active_session_confinement",
+    default=None,
+)
 
 READONLY_PACKAGE_MARKERS: Tuple[str, ...] = (
     "site-packages",
@@ -377,6 +389,132 @@ def _is_under_prefix(cand_low: str, prefix_low: str) -> bool:
     if not p_clean:
         return cand_low.startswith("/")
     return c_clean == p_clean or c_clean.startswith(p_clean + sep)
+
+
+def _is_under_locked_roots(
+    cand_path: Union[Path, str],
+    locked_roots: Sequence[Union[Path, str]],
+) -> bool:
+    if not locked_roots:
+        return False
+    cand_low = str(canonical_realpath(cand_path)).lower().rstrip("\\/")
+    if not cand_low:
+        return False
+    for lr in locked_roots:
+        lr_s = str(lr or "").strip()
+        if not lr_s:
+            continue
+        lr_low = str(canonical_realpath(lr_s)).lower().rstrip("\\/")
+        if lr_low and _is_under_prefix(cand_low, lr_low):
+            return True
+    return False
+
+
+def _is_locked_git_escape_target(cand_path: Path) -> bool:
+    """Block `.git/hooks` and `.git/config` inside session-locked directories while permitting `.git/worktrees`."""
+    parts_low = [pt.lower() for pt in cand_path.parts]
+    for idx in range(len(parts_low) - 1):
+        if parts_low[idx] == ".git":
+            nxt = parts_low[idx + 1]
+            if nxt == "worktrees":
+                return False
+            if nxt in ("hooks", "config"):
+                return True
+    return False
+
+
+def _normalize_session_confinement_profile(profile: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    if profile is None:
+        return None
+    if not isinstance(profile, Mapping):
+        raise TypeError(f"session confinement profile must be a Mapping or None, got {type(profile).__name__}")
+
+    sid = str(profile.get("session_id") or "").strip()
+    issued_by = str(profile.get("issued_by") or "auto").strip() or "auto"
+    custom_label = str(profile.get("custom_label") or "").strip()
+
+    raw_dcwd = str(profile.get("default_cwd") or "").strip()
+    dcwd = str(canonical_realpath(raw_dcwd)) if raw_dcwd else ""
+
+    raw_lr = profile.get("locked_roots")
+    if raw_lr is None and "locked_roots_json" in profile:
+        try:
+            parsed_lr = json.loads(str(profile.get("locked_roots_json") or "[]"))
+            raw_lr = parsed_lr if isinstance(parsed_lr, list) else []
+        except Exception:
+            raw_lr = []
+
+    lr_items: List[Any] = []
+    if isinstance(raw_lr, (str, Path)):
+        if str(raw_lr).strip():
+            lr_items.append(raw_lr)
+    elif isinstance(raw_lr, Sequence):
+        lr_items.extend(raw_lr)
+
+    norm_roots: List[str] = []
+    seen_roots: Set[str] = set()
+    for item in lr_items:
+        if item is None or isinstance(item, bool):
+            continue
+        s_it = str(item).strip()
+        if not s_it:
+            continue
+        rp_str = str(canonical_realpath(s_it))
+        rk = os.path.normcase(rp_str).rstrip("\\/")
+        if rk and rk not in seen_roots:
+            seen_roots.add(rk)
+            norm_roots.append(rp_str)
+
+    raw_lm = str(profile.get("lock_mode") or "unlocked").strip().lower()
+    lock_mode = raw_lm if raw_lm in SESSION_LOCK_MODES else "unlocked"
+
+    raw_mt = str(profile.get("max_tier") or "inherit").strip().lower()
+    max_tier = raw_mt if raw_mt in SESSION_MAX_TIERS else "inherit"
+
+    raw_sh = profile.get("allow_native_shell", True)
+    if isinstance(raw_sh, str):
+        allow_native_shell = raw_sh.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        allow_native_shell = bool(raw_sh)
+
+    out: Dict[str, Any] = {
+        "session_id": sid,
+        "issued_by": issued_by,
+        "custom_label": custom_label,
+        "default_cwd": dcwd,
+        "locked_roots": norm_roots,
+        "lock_mode": lock_mode,
+        "max_tier": max_tier,
+        "allow_native_shell": allow_native_shell,
+    }
+    if "last_tool" in profile:
+        out["last_tool"] = str(profile.get("last_tool") or "")
+    if "last_target_path" in profile:
+        out["last_target_path"] = str(profile.get("last_target_path") or "")
+    if "updated_at" in profile and profile.get("updated_at") is not None:
+        out["updated_at"] = profile.get("updated_at")
+    return out
+
+
+def get_active_session_confinement() -> Optional[Dict[str, Any]]:
+    """Return a copy of the active request-scoped session confinement profile (`None` if unset)."""
+    cur = _ACTIVE_SESSION_CONFINEMENT.get()
+    if cur is None:
+        return None
+    copied = dict(cur)
+    copied["locked_roots"] = list(cur.get("locked_roots") or [])
+    return copied
+
+
+@contextlib.contextmanager
+def session_confinement_scope(profile: Optional[Mapping[str, Any]]) -> Iterator[Optional[Dict[str, Any]]]:
+    """Bind request-scoped session directory/permission confinement in `_ACTIVE_SESSION_CONFINEMENT`."""
+    norm = _normalize_session_confinement_profile(profile)
+    token = _ACTIVE_SESSION_CONFINEMENT.set(norm)
+    try:
+        yield get_active_session_confinement()
+    finally:
+        _ACTIVE_SESSION_CONFINEMENT.reset(token)
 
 
 def _build_env_lookup() -> Dict[str, str]:
@@ -1845,6 +1983,26 @@ class WorkspaceGuard:
         except Exception:
             pass
 
+    def _resolve_session_default_anchor(self) -> Optional[Path]:
+        conf = _ACTIVE_SESSION_CONFINEMENT.get()
+        if conf is None:
+            return None
+        lock_mode = str(conf.get("lock_mode") or "unlocked").strip().lower()
+        locked_roots = [canonical_realpath(r) for r in (conf.get("locked_roots") or []) if str(r).strip()]
+        raw_dcwd = str(conf.get("default_cwd") or "").strip()
+        if raw_dcwd:
+            dc_p = canonical_realpath(raw_dcwd)
+            if dc_p.is_dir():
+                if lock_mode == "full_jail" and locked_roots:
+                    if _is_under_locked_roots(dc_p, locked_roots):
+                        return dc_p
+                else:
+                    return dc_p
+        for lr in locked_roots:
+            if lr.is_dir():
+                return lr
+        return None
+
     def normalize_target_path(self, path_str: Union[str, Path], base_dir: Optional[Union[str, Path]] = None) -> Path:
         raw_in = strip_file_uri(str(path_str or "").strip())
         expanded = expand_env_and_tilde(raw_in)
@@ -1856,10 +2014,14 @@ class WorkspaceGuard:
         if not p.is_absolute():
             if base_dir is not None and str(base_dir).strip():
                 anchor = Path(expand_env_and_tilde(str(base_dir).strip()))
-            elif self.workspace_roots:
-                anchor = self.workspace_roots[0]
             else:
-                anchor = Path.cwd()
+                sess_anchor = self._resolve_session_default_anchor()
+                if sess_anchor is not None:
+                    anchor = sess_anchor
+                elif self.workspace_roots:
+                    anchor = self.workspace_roots[0]
+                else:
+                    anchor = Path.cwd()
             p = anchor / p
         return canonical_realpath(p)
 
@@ -2121,10 +2283,18 @@ class WorkspaceGuard:
         path_str: Union[str, Path],
         mode: str = "read",
         *,
+        write: Optional[bool] = None,
         tool_name: str = "",
         extra_args: Optional[Dict[str, Any]] = None,
         record_event: bool = True,
     ) -> Optional[str]:
+        if write is not None:
+            mode = "write" if bool(write) else "read"
+        elif str(mode or "read").strip().lower() in ("write", "edit", "delete", "append", "mutate"):
+            mode = "write"
+        else:
+            mode = "read"
+
         def _rec(ev: str, tgt: str, rsn: str) -> None:
             if record_event:
                 self.record_security_event(ev, tgt, rsn)
@@ -2221,6 +2391,49 @@ class WorkspaceGuard:
             if ro_reason:
                 _rec("readonly_workspace_write_blocked", norm, ro_reason)
                 return f"[GUARD WORKSPACE SANDBOX]: {ro_reason}"
+
+        conf = _ACTIVE_SESSION_CONFINEMENT.get()
+        if conf is not None:
+            sid_disp = str(conf.get("session_id") or "current")
+            conf_max_tier = str(conf.get("max_tier") or "inherit").strip().lower()
+            conf_lock_mode = str(conf.get("lock_mode") or "unlocked").strip().lower()
+            conf_locked_roots = [str(r) for r in (conf.get("locked_roots") or []) if str(r).strip()]
+
+            if conf_max_tier == "readonly" and mode == "write":
+                reason = (
+                    f"Session `{sid_disp}` is under read-only protection (`max_tier='readonly'`); "
+                    f"write access to `{norm}` is prohibited. Unlock write permission in the Studio Active Sessions panel if needed."
+                )
+                _rec("session_readonly_write_blocked", norm, f"{ERR_SESSION_READONLY_LOCKED}: {reason}")
+                return f"[SESSION READONLY LOCK] ({ERR_SESSION_READONLY_LOCKED}): {reason}"
+
+            if conf_lock_mode == "full_jail" and conf_locked_roots:
+                if not _is_under_locked_roots(resolved, conf_locked_roots):
+                    roots_disp = ", ".join(f"`{r}`" for r in conf_locked_roots)
+                    reason = (
+                        f"Session `{sid_disp}` is strictly confined to [{roots_disp}] (`lock_mode='full_jail'`); "
+                        f"{mode} access outside locked directories (`{norm}`) is prohibited."
+                    )
+                    _rec(f"session_full_jail_{mode}_blocked", norm, f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+                if mode == "write" and _is_locked_git_escape_target(resolved):
+                    reason = f"Modifying `.git/hooks` or `.git/config` inside a session-locked directory (`{norm}`) is prohibited."
+                    _rec("session_git_hook_escape_blocked", norm, f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+
+            elif conf_lock_mode == "write_fence" and conf_locked_roots and mode == "write":
+                if not _is_under_locked_roots(resolved, conf_locked_roots):
+                    roots_disp = ", ".join(f"`{r}`" for r in conf_locked_roots)
+                    reason = (
+                        f"Session `{sid_disp}` is write-fenced to [{roots_disp}] (`lock_mode='write_fence'`); "
+                        f"write access outside locked directories (`{norm}`) is prohibited."
+                    )
+                    _rec("session_write_fence_blocked", norm, f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+                if _is_locked_git_escape_target(resolved):
+                    reason = f"Modifying `.git/hooks` or `.git/config` inside a session-locked directory (`{norm}`) is prohibited."
+                    _rec("session_git_hook_escape_blocked", norm, f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
 
         gate_err = _invoke_extra_access_gate(
             self.extra_access_gate,
@@ -2821,11 +3034,47 @@ class WorkspaceGuard:
         else:
             eff_cmd = strip_shell_comments(strip_powershell_backticks(command))
 
+        sess_anchor = self._resolve_session_default_anchor()
         eff_base = (
             str(cwd or "").strip()
+            or (str(sess_anchor) if sess_anchor is not None else "")
             or (str(self.workspace_roots[0]) if self.workspace_roots else "")
             or str(Path.cwd())
         )
+
+        conf = _ACTIVE_SESSION_CONFINEMENT.get()
+        conf_sid = str((conf or {}).get("session_id") or "current")
+        conf_max_tier = str((conf or {}).get("max_tier") or "inherit").strip().lower()
+        conf_allow_shell = bool((conf or {}).get("allow_native_shell", True))
+        conf_lock_mode = str((conf or {}).get("lock_mode") or "unlocked").strip().lower()
+        conf_locked_roots = [str(r) for r in ((conf or {}).get("locked_roots") or []) if str(r).strip()]
+        has_session_dir_lock = bool(conf is not None and conf_lock_mode in ("write_fence", "full_jail") and conf_locked_roots)
+
+        if conf is not None:
+            if conf_max_tier == "readonly" and str(tool_name or "").strip().lower() != "batch_probe":
+                reason = (
+                    f"Session `{conf_sid}` is under read-only protection (`max_tier='readonly'`); "
+                    "command/script execution is prohibited. Unlock write permission in the Studio Active Sessions panel if needed."
+                )
+                self.record_security_event("session_readonly_cmd_blocked", command[:240], f"{ERR_SESSION_READONLY_LOCKED}: {reason}")
+                return f"[SESSION READONLY LOCK] ({ERR_SESSION_READONLY_LOCKED}): {reason}"
+            if (not conf_allow_shell) and (not is_python_code):
+                reason = (
+                    f"Native shell execution (`run_command` / `bg_command`) is disabled for session `{conf_sid}` "
+                    "(`allow_native_shell=false`); use file tools or audited `run_python` instead."
+                )
+                self.record_security_event("session_shell_disabled_blocked", command[:240], f"{ERR_SESSION_SHELL_DISABLED}: {reason}")
+                return f"[SESSION SHELL DISABLED] ({ERR_SESSION_SHELL_DISABLED}): {reason}"
+            if conf_lock_mode == "full_jail" and conf_locked_roots and str(cwd or "").strip():
+                eff_base_real = canonical_realpath(eff_base)
+                if not _is_under_locked_roots(eff_base_real, conf_locked_roots):
+                    roots_disp = ", ".join(f"`{r}`" for r in conf_locked_roots)
+                    reason = (
+                        f"Session `{conf_sid}` is strictly confined to [{roots_disp}] (`lock_mode='full_jail'`); "
+                        f"command cwd `{eff_base_real}` is outside locked directories."
+                    )
+                    self.record_security_event("session_full_jail_cwd_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
 
         # When `is_python_code=True` and code parses into valid Python AST, evaluate
         # sensitive paths, mode secrets, workspace boundaries, subprocesses, and SSRF strictly
@@ -2836,19 +3085,29 @@ class WorkspaceGuard:
             except SyntaxError:
                 py_tree = None
             if py_tree is not None:
-                if _python_ast_flow_has_forbidden_write(
-                    py_tree,
-                    lambda s: self._is_forbidden_write_str(s, eff_base),
-                    recursive_cmd_checker=lambda sub_c: self.check_destructive_command(sub_c, cwd=eff_base),
-                ):
-                    reason = "Mutating protected files, persistence hooks, or outside-workspace paths via Python AST is prohibited."
-                    self.record_security_event("py_ast_taint_blocked", command, reason)
-                    return f"[GUARD AST TAINT]: {reason}"
                 ast_hit = self._analyze_python_ast_call_sites(py_tree, eff_base)
                 if ast_hit is not None:
                     ev_type, err_msg = ast_hit
                     self.record_security_event(ev_type, command[:240], err_msg)
                     return err_msg
+                if _python_ast_flow_has_forbidden_write(
+                    py_tree,
+                    lambda s: self._is_forbidden_write_str(s, eff_base),
+                    recursive_cmd_checker=lambda sub_c: self.check_destructive_command(sub_c, cwd=eff_base),
+                ):
+                    if has_session_dir_lock:
+                        for sub_nd in ast.walk(py_tree):
+                            if isinstance(sub_nd, ast.Constant) and isinstance(sub_nd.value, str):
+                                lit_s = sub_nd.value.strip()
+                                if lit_s and not _URL_SCHEME_RE.match(lit_s):
+                                    cand_lit = self.normalize_target_path(lit_s, base_dir=eff_base)
+                                    lit_err = self.check_path_access(cand_lit, mode="write", record_event=False)
+                                    if lit_err and ERR_SESSION_DIRECTORY_LOCKED in lit_err:
+                                        self.record_security_event("session_py_ast_taint_blocked", command[:240], lit_err)
+                                        return lit_err
+                    reason = "Mutating protected files, persistence hooks, or outside-workspace paths via Python AST is prohibited."
+                    self.record_security_event("py_ast_taint_blocked", command, reason)
+                    return f"[GUARD AST TAINT]: {reason}"
                 gate_err = _invoke_extra_access_gate(
                     self.extra_access_gate,
                     kind="command",
@@ -2885,27 +3144,62 @@ class WorkspaceGuard:
         if not is_python_code:
             for rx in (_SHELL_REDIRECT_TAMPER_RE, _SHELL_CMDLET_TAMPER_RE):
                 for m_sh in rx.finditer(eff_cmd):
-                    if self._is_forbidden_write_str(m_sh.group(1), eff_base):
+                    raw_sh_t = (m_sh.group(1) or "").strip().strip("'\"")
+                    if self._is_forbidden_write_str(raw_sh_t, eff_base):
+                        if raw_sh_t and not re.search(r"[<>\"|\x00-\x1f]", raw_sh_t):
+                            exp_sh = expand_env_and_tilde(raw_sh_t)
+                            sh_cand: Union[str, Path] = (
+                                self.normalize_target_path(raw_sh_t, base_dir=eff_base)
+                                if (not Path(exp_sh).is_absolute() and eff_base)
+                                else raw_sh_t
+                            )
+                            sh_acc_err = self.check_path_access(sh_cand, mode="write", record_event=False)
+                            if sh_acc_err and (
+                                ERR_SESSION_DIRECTORY_LOCKED in sh_acc_err
+                                or ERR_SESSION_READONLY_LOCKED in sh_acc_err
+                            ):
+                                self.record_security_event("session_cmd_redirect_blocked", command[:240], sh_acc_err)
+                                return sh_acc_err
                         reason = "Modifying protected MCP files via shell commands is prohibited."
                         self.record_security_event("cmd_self_tamper_blocked", command, reason)
                         return f"[GUARD ANTI-TAMPER]: {reason}"
-            tainted_ps: Set[str] = set()
+            tainted_ps: Dict[str, Optional[str]] = {}
             for seg in re.split(r"[\n;|]+", eff_cmd):
                 for mv in _PS_VAR_ASSIGN_RE.finditer(seg):
                     vn = mv.group(1).lower()
-                    if self._is_forbidden_write_str(mv.group(2), eff_base):
-                        tainted_ps.add(vn)
+                    raw_pv = (mv.group(2) or "").strip().strip("'\"")
+                    if self._is_forbidden_write_str(raw_pv, eff_base):
+                        pv_err: Optional[str] = None
+                        if raw_pv and not re.search(r"[<>\"|\x00-\x1f]", raw_pv):
+                            exp_pv = expand_env_and_tilde(raw_pv)
+                            pv_cand: Union[str, Path] = (
+                                self.normalize_target_path(raw_pv, base_dir=eff_base)
+                                if (not Path(exp_pv).is_absolute() and eff_base)
+                                else raw_pv
+                            )
+                            cand_e = self.check_path_access(pv_cand, mode="write", record_event=False)
+                            if cand_e and (
+                                ERR_SESSION_DIRECTORY_LOCKED in cand_e
+                                or ERR_SESSION_READONLY_LOCKED in cand_e
+                            ):
+                                pv_err = cand_e
+                        tainted_ps[vn] = pv_err
                     else:
-                        tainted_ps.discard(vn)
+                        tainted_ps.pop(vn, None)
                 if tainted_ps and _SHELL_WRITE_CMD_RE.search(seg):
                     for ref_m in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*)\b", seg):
-                        if ref_m.group(1).lower() in tainted_ps:
+                        hit_vn = ref_m.group(1).lower()
+                        if hit_vn in tainted_ps:
+                            sess_pv_err = tainted_ps[hit_vn]
+                            if sess_pv_err:
+                                self.record_security_event("session_cmd_ps_taint_blocked", command[:240], sess_pv_err)
+                                return sess_pv_err
                             reason = "Modifying protected target via tainted shell variable is prohibited."
                             self.record_security_event("cmd_ps_taint_blocked", command, reason)
                             return f"[GUARD ANTI-TAMPER]: {reason}"
 
         restrict_ws = bool(self.restrict_to_workspace and self.workspace_roots)
-        if restrict_ws and not is_python_code:
+        if (restrict_ws or has_session_dir_lock) and not is_python_code:
             if re.search(
                 r"(?i)(?:(?:^|[\s;|&(])(?:cmd(?:\.exe)?\s+/c\s+)?mklink\b|\b(?:New-Item|ni)\b[^\r\n;|&]*-(?:ItemType|Type)\s+['\"]?(?:Junction|SymbolicLink|HardLink)\b|::\s*Create(?:SymbolicLink|Junction)\s*\(|\bfsutil(?:\.exe)?\s+(?:reparsepoint|hardlink)\b)",
                 eff_cmd,
@@ -2975,7 +3269,7 @@ class WorkspaceGuard:
         # Collect redirection and explicit mutation target paths so `2>nul` or `-o build/ext.pyd` never poison `-I` toolchain headers
         redir_write_tokens: Set[str] = set()
         explicit_mut_paths: Set[str] = self._collect_shell_mutated_paths(shell_token_cmd, eff_base) if not is_python_code else set()
-        if not is_python_code and self.readonly_workspace_roots:
+        if not is_python_code and (self.readonly_workspace_roots or has_session_dir_lock):
             for m_rd in re.finditer(r"(?:^|[\s;|(&])\d*>{1,2}(?!&)\s*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s\"'|&;<>()`]+))", eff_cmd):
                 rt = (m_rd.group(1) or m_rd.group(2) or m_rd.group(3) or "").strip()
                 if rt and rt.lower().replace("\\", "/") not in null_devs:
@@ -3055,6 +3349,65 @@ class WorkspaceGuard:
                 reason = f"Tier {self.tier} restricts command/script file access to [{roots_disp}] (got `{base_cand}` from `{tok}`)."
                 self.record_security_event("cmd_workspace_escape_blocked", command, reason)
                 return f"[GUARD WORKSPACE SANDBOX]: {reason}"
+
+            if has_session_dir_lock:
+                roots_s_disp = ", ".join(f"`{r}`" for r in conf_locked_roots)
+                if conf_lock_mode == "full_jail":
+                    if (not is_python_code) and is_exec_pos and self._is_allowed_runtime_executable(base_cand):
+                        pass
+                    elif not _is_under_locked_roots(base_cand, conf_locked_roots):
+                        reason = (
+                            f"Session `{conf_sid}` is strictly confined to [{roots_s_disp}] (`lock_mode='full_jail'`); "
+                            f"command target `{base_cand}` (from `{tok}`) is outside locked directories."
+                        )
+                        self.record_security_event("session_cmd_full_jail_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                        return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+                    elif (has_shell_write or is_tok_mutated) and _is_locked_git_escape_target(base_cand):
+                        reason = f"Modifying `.git/hooks` or `.git/config` via shell inside a locked directory (`{base_cand}`) is prohibited."
+                        self.record_security_event("session_cmd_git_escape_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                        return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+                elif conf_lock_mode == "write_fence":
+                    is_sess_write_tok = (not is_exec_pos) and (
+                        tok in redir_write_tokens
+                        or is_tok_mutated
+                        or (
+                            has_shell_write
+                            and not explicit_mut_paths
+                            and not re.search(r"(?i)\b(?:cp|Copy-Item|cpi)\b", masked_eff_cmd)
+                        )
+                    )
+                    if is_sess_write_tok:
+                        if not _is_under_locked_roots(base_cand, conf_locked_roots):
+                            reason = (
+                                f"Session `{conf_sid}` is write-fenced to [{roots_s_disp}] (`lock_mode='write_fence'`); "
+                                f"shell write target `{base_cand}` (from `{tok}`) is outside locked directories."
+                            )
+                            self.record_security_event("session_cmd_write_fence_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                            return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+                        if _is_locked_git_escape_target(base_cand):
+                            reason = f"Modifying `.git/hooks` or `.git/config` via shell inside a locked directory (`{base_cand}`) is prohibited."
+                            self.record_security_event("session_cmd_git_escape_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                            return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+
+        if has_session_dir_lock and (explicit_mut_paths or redir_write_tokens):
+            roots_s_disp = ", ".join(f"`{r}`" for r in conf_locked_roots)
+            combined_mut_targets: List[Path] = [Path(mp_str) for mp_str in explicit_mut_paths]
+            for rt_str in redir_write_tokens:
+                rt_cand = self.normalize_target_path(rt_str, base_dir=eff_base)
+                if rt_cand not in combined_mut_targets:
+                    combined_mut_targets.append(rt_cand)
+            for mp_cand in combined_mut_targets:
+                if not _is_under_locked_roots(mp_cand, conf_locked_roots):
+                    reason = (
+                        f"Session `{conf_sid}` is locked to [{roots_s_disp}] (`lock_mode='{conf_lock_mode}'`); "
+                        f"shell write target `{mp_cand}` is outside locked directories."
+                    )
+                    self.record_security_event("session_cmd_mut_path_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
+                if _is_locked_git_escape_target(mp_cand):
+                    reason = f"Modifying `.git/hooks` or `.git/config` via shell inside a locked directory (`{mp_cand}`) is prohibited."
+                    self.record_security_event("session_cmd_git_escape_blocked", command[:240], f"{ERR_SESSION_DIRECTORY_LOCKED}: {reason}")
+                    return f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED}): {reason}"
 
         gate_err = _invoke_extra_access_gate(
             self.extra_access_gate,
@@ -3407,10 +3760,11 @@ def check_path_access(
     path_str: Union[str, Path],
     mode: str = "read",
     *,
+    write: Optional[bool] = None,
     tool_name: str = "",
     extra_args: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    return DEFAULT_GUARD.check_path_access(path_str, mode=mode, tool_name=tool_name, extra_args=extra_args)
+    return DEFAULT_GUARD.check_path_access(path_str, mode=mode, write=write, tool_name=tool_name, extra_args=extra_args)
 
 
 def check_command_pipelock(

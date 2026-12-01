@@ -3,7 +3,7 @@
   "name": "cosmos-mcp",
   "display_name": "WebAI2PC (Cosmos MCP)",
   "version": "1.2.2",
-  "description": "Primarily designed to connect Web Google Gemini (Task Mode & mobile App) and Web ChatGPT (everyday Chat mode + Work mode) to your PC over Streamable HTTP OAuth 2.1, while also providing a parent-bound stdio MCP entry here with 16 core workspace tools, pre-edit snapshots, and recoverable trash.",
+  "description": "Open-source self-hosted remote MCP gateway connecting Google Gemini Web (Task Mode, Scheduled Actions & Mobile App) and ChatGPT Web (Chat & Work modes) to your Windows, macOS, or Linux PC over Streamable HTTP OAuth 2.1, while also providing a parent-bound stdio MCP entry with 16 workspace tools, Office editing, pre-edit snapshots, and recoverable trash.",
   "author": {
     "name": "cosmosomo",
     "url": "https://github.com/cosmosomo/WebAI2PC"

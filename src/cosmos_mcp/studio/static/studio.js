@@ -2469,6 +2469,16 @@
       pillGroup.appendChild(btnRo);
       right.appendChild(pillGroup);
 
+      var presetLockBtn = document.createElement("button");
+      presetLockBtn.type = "button";
+      presetLockBtn.className = "btn btn-sm ws-preset-lock-btn";
+      presetLockBtn.textContent = "复制预锁会话词";
+      presetLockBtn.title = "为当前工作目录预建锁定会话 ID 并复制首句唤醒词";
+      presetLockBtn.addEventListener("click", function () {
+        mintPresetLockedSessionForRoot(r, curMode === "readonly", presetLockBtn);
+      });
+      right.appendChild(presetLockBtn);
+
       if (!isPrimary) {
         var permSel = document.createElement("select");
         permSel.className = "ws-perm-select";
@@ -7109,7 +7119,12 @@
     var mode = src.mode === "off" || src.mode === "solo" || src.mode === "collab" ? src.mode : DEFAULT_MINDBOARD_POLICY_UI.mode;
     var isolation = src.isolation === "global" ? "global" : "per_workspace";
     var sidPol =
-      src.session_id_policy === "nudge" || src.session_id_policy === "strict" ? src.session_id_policy : "auto";
+      src.session_id_policy === "nudge" ||
+      src.session_id_policy === "required_fast" ||
+      src.session_id_policy === "strict"
+        ? src.session_id_policy
+        : "auto";
+    var newSessPerm = src.new_session_permission === "readonly" ? "readonly" : "inherit";
     var instMode =
       src.instructions_mode === "off" || src.instructions_mode === "proactive"
         ? src.instructions_mode
@@ -7127,6 +7142,7 @@
       mode: mode,
       isolation: isolation,
       session_id_policy: sidPol,
+      new_session_permission: newSessPerm,
       instructions_mode: instMode,
       piggyback_mode: piggyMode,
       max_piggyback_chars: maxChars,
@@ -7166,6 +7182,9 @@
       charsInp.value = String(mb.max_piggyback_chars);
     }
 
+    if ($("chk-mindboard-new-session-readonly")) {
+      $("chk-mindboard-new-session-readonly").checked = mb.new_session_permission === "readonly";
+    }
     if ($("chk-mindboard-readonly-post")) {
       $("chk-mindboard-readonly-post").checked = Boolean(mb.readonly_allow_post);
     }
@@ -7235,6 +7254,114 @@
     return { label: "进行中", cls: "is-active" };
   }
 
+  function extractPathLeafName(rawPath) {
+    var s = String(rawPath || "").trim().replace(/[\\/]+$/, "");
+    if (!s) return "";
+    var parts = s.split(/[\\/]/);
+    return parts[parts.length - 1] || s;
+  }
+
+  function mapSessionLockBadge(lockMode, maxTier) {
+    if (String(maxTier || "").toLowerCase() === "readonly") {
+      return { label: "仅只读", cls: "is-ro", uiVal: "readonly" };
+    }
+    var lm = String(lockMode || "unlocked").toLowerCase();
+    if (lm === "full_jail") {
+      return { label: "读写全锁", cls: "is-jail", uiVal: "full_jail" };
+    }
+    if (lm === "write_fence") {
+      return { label: "写锁死", cls: "is-fence", uiVal: "write_fence" };
+    }
+    return { label: "未锁定", cls: "is-unlocked", uiVal: "unlocked" };
+  }
+
+  function mintPresetLockedSessionForRoot(rootPath, isReadonlyRoot, btnEl) {
+    if (!rootPath) return;
+    ++mindboardOverviewReqSeq;
+    if (btnEl) btnEl.disabled = true;
+    var leaf = extractPathLeafName(rootPath) || "workspace";
+    apiFetch("/api/studio/mindboard/session_lock", {
+      method: "POST",
+      body: {
+        action: "mint_preset",
+        locked_roots: [rootPath],
+        default_cwd: rootPath,
+        lock_mode: isReadonlyRoot ? "full_jail" : "write_fence",
+        max_tier: isReadonlyRoot ? "readonly" : "inherit",
+        custom_label: leaf,
+      },
+    })
+      .then(function (d) {
+        if (btnEl) btnEl.disabled = false;
+        if (!d || !d.ok) {
+          showToast((d && d.error) || "预建锁定会话失败", true);
+          return;
+        }
+        if (d.wake_prompt) {
+          copyText(d.wake_prompt, btnEl);
+        }
+        if (d.overview) {
+          ++mindboardOverviewReqSeq;
+          renderMindboardOverview(d.overview);
+        }
+        showToast(d.message || "已预建锁定会话并复制唤醒词", false);
+      })
+      .catch(function () {
+        if (btnEl) btnEl.disabled = false;
+        showToast("预建锁定会话失败", true);
+      });
+  }
+
+  function saveSessionLockUpdate(sid, uiLockVal, rootPathVal, labelVal, disableShell, btnEl) {
+    var trimmedRoot = String(rootPathVal || "").trim();
+    if ((uiLockVal === "write_fence" || uiLockVal === "full_jail") && !trimmedRoot) {
+      showToast("启用目录锁定时请先选择或填写目标目录路径", true);
+      return;
+    }
+    var lockModeSend = "unlocked";
+    var maxTierSend = "inherit";
+    if (uiLockVal === "readonly") {
+      maxTierSend = "readonly";
+      lockModeSend = trimmedRoot ? "full_jail" : "unlocked";
+    } else if (uiLockVal === "write_fence" || uiLockVal === "full_jail") {
+      lockModeSend = uiLockVal;
+      maxTierSend = "inherit";
+    }
+    ++mindboardOverviewReqSeq;
+    if (btnEl) btnEl.disabled = true;
+    apiFetch("/api/studio/mindboard/session_lock", {
+      method: "POST",
+      body: {
+        action: "update",
+        session_id: sid,
+        custom_label: String(labelVal || "").trim(),
+        default_cwd: trimmedRoot,
+        locked_roots: trimmedRoot ? [trimmedRoot] : [],
+        lock_mode: lockModeSend,
+        max_tier: maxTierSend,
+        allow_native_shell: !disableShell,
+      },
+    })
+      .then(function (d) {
+        if (btnEl) btnEl.disabled = false;
+        if (!d || !d.ok) {
+          showToast((d && d.error) || "保存会话锁定设置失败", true);
+          return;
+        }
+        if (d.overview) {
+          ++mindboardOverviewReqSeq;
+          renderMindboardOverview(d.overview);
+        } else {
+          refreshMindboardOverview(true);
+        }
+        showToast(d.message || "已保存会话目录锁定设置", false);
+      })
+      .catch(function () {
+        if (btnEl) btnEl.disabled = false;
+        showToast("保存会话锁定设置失败", true);
+      });
+  }
+
   function renderMindboardOverview(doc) {
     mindboardOverviewCache = doc || {};
     var sessions = Array.isArray(doc && doc.sessions) ? doc.sessions : [];
@@ -7243,6 +7370,12 @@
       : Array.isArray(doc && doc.public_posts)
       ? doc.public_posts
       : [];
+    var wsRoots =
+      Array.isArray(doc && doc.workspace_roots) && doc.workspace_roots.length
+        ? doc.workspace_roots
+        : Array.isArray(state && state.workspace_roots)
+        ? state.workspace_roots
+        : [];
 
     if ($("mindboard-radar-summary-count")) {
       $("mindboard-radar-summary-count").textContent = sessions.length + " 个活跃会话";
@@ -7265,7 +7398,11 @@
       } else {
         sessions.forEach(function (sess) {
           var sid = String(sess.session_id || sess.id || sess.caller || "").trim() || "unknown";
-          var title = String(sess.title || sess.goal || sess.summary || sess.task || "").trim() || "未命名会话";
+          var customLbl = String(sess.custom_label || "").trim();
+          var title =
+            customLbl ||
+            String(sess.title || sess.goal || sess.summary || sess.task || "").trim() ||
+            "未命名会话";
           var scopePair = formatMindboardScopePair(sess.initial_scope, sess.current_scope || sess.scope);
           var openCnt =
             typeof sess.open_questions_count === "number"
@@ -7279,6 +7416,7 @@
               : Number(sess.unresolved_count || 0);
           if (!Number.isFinite(openCnt) || openCnt < 0) openCnt = 0;
           var stInfo = mapMindboardSessionStatus(sess.status || sess.phase);
+          var lkInfo = mapSessionLockBadge(sess.lock_mode, sess.max_tier);
 
           var row = document.createElement("div");
           row.className = "mb-session-row";
@@ -7294,6 +7432,11 @@
           idCode.className = "mb-session-id-code";
           idCode.textContent = sid;
           badges.appendChild(idCode);
+
+          var lkPill = document.createElement("span");
+          lkPill.className = "mb-lock-pill " + lkInfo.cls;
+          lkPill.textContent = lkInfo.label;
+          badges.appendChild(lkPill);
 
           var stPill = document.createElement("span");
           stPill.className = "mb-status-pill" + (stInfo.cls ? " " + stInfo.cls : "");
@@ -7340,11 +7483,115 @@
           titleEl.textContent = title;
           row.appendChild(titleEl);
 
+          var lastToolStr = String(sess.last_tool || "").trim();
+          var lastTargetLeaf = extractPathLeafName(sess.last_target_path || "");
+          if (lastToolStr || lastTargetLeaf) {
+            var actEl = document.createElement("div");
+            actEl.className = "mb-session-activity";
+            var actSummary = lastToolStr && lastTargetLeaf
+              ? lastToolStr + " · " + lastTargetLeaf
+              : lastToolStr || lastTargetLeaf;
+            actEl.textContent = "最近调用：" + actSummary;
+            row.appendChild(actEl);
+          }
+
           var scopeEl = document.createElement("div");
           scopeEl.className = "mb-session-scope";
           scopeEl.textContent = scopePair || "未声明范围";
           row.appendChild(scopeEl);
 
+          var lockBar = document.createElement("div");
+          lockBar.className = "mb-session-lock-bar";
+
+          var lblInp = document.createElement("input");
+          lblInp.type = "text";
+          lblInp.className = "flex-input mb-lock-label-input";
+          lblInp.placeholder = "会话备注名";
+          lblInp.maxLength = 120;
+          lblInp.value = customLbl;
+          lockBar.appendChild(lblInp);
+
+          var modeSel = document.createElement("select");
+          modeSel.className = "flex-input mb-lock-mode-select";
+          modeSel.setAttribute("aria-label", "目录锁定模式");
+          [
+            { val: "unlocked", text: "不限（跟随全局）" },
+            { val: "write_fence", text: "读放开·写锁死此目录" },
+            { val: "full_jail", text: "读写全锁死此目录" },
+            { val: "readonly", text: "仅只读" },
+          ].forEach(function (item) {
+            var opt = document.createElement("option");
+            opt.value = item.val;
+            opt.textContent = item.text;
+            if (item.val === lkInfo.uiVal) opt.selected = true;
+            modeSel.appendChild(opt);
+          });
+          lockBar.appendChild(modeSel);
+
+          var curLockedRoot =
+            (Array.isArray(sess.locked_roots) && sess.locked_roots.length ? String(sess.locked_roots[0] || "") : "") ||
+            String(sess.default_cwd || "");
+
+          var rootInp = document.createElement("input");
+          rootInp.type = "text";
+          rootInp.className = "flex-input mb-lock-root-input";
+          rootInp.placeholder = "锁定或默认目录路径";
+          rootInp.value = curLockedRoot;
+
+          if (wsRoots.length > 0) {
+            var wsSel = document.createElement("select");
+            wsSel.className = "flex-input mb-lock-ws-select";
+            wsSel.setAttribute("aria-label", "快捷选择工作目录");
+            var placeholderOpt = document.createElement("option");
+            placeholderOpt.value = "";
+            placeholderOpt.textContent = "快捷选目录…";
+            wsSel.appendChild(placeholderOpt);
+            wsRoots.forEach(function (wr) {
+              var wOpt = document.createElement("option");
+              wOpt.value = wr;
+              wOpt.textContent = extractPathLeafName(wr) || wr;
+              if (wr === curLockedRoot) wOpt.selected = true;
+              wsSel.appendChild(wOpt);
+            });
+            wsSel.addEventListener("change", function () {
+              if (wsSel.value) {
+                rootInp.value = wsSel.value;
+              }
+            });
+            lockBar.appendChild(wsSel);
+          }
+
+          lockBar.appendChild(rootInp);
+
+          var noShellLbl = document.createElement("label");
+          noShellLbl.className = "mb-unlock-label mb-noshell-label";
+          var noShellChk = document.createElement("input");
+          noShellChk.type = "checkbox";
+          noShellChk.className = "mb-noshell-chk";
+          noShellChk.checked = sess.allow_native_shell === false;
+          var noShellSpan = document.createElement("span");
+          noShellSpan.textContent = "禁原生 Shell";
+          noShellLbl.appendChild(noShellChk);
+          noShellLbl.appendChild(noShellSpan);
+          lockBar.appendChild(noShellLbl);
+
+          var saveLockBtn = document.createElement("button");
+          saveLockBtn.type = "button";
+          saveLockBtn.className = "btn btn-tonal btn-sm mb-save-lock-btn";
+          saveLockBtn.textContent = "保存锁定";
+          saveLockBtn.addEventListener("click", function () {
+            saveSessionLockUpdate(
+              sid,
+              modeSel.value,
+              rootInp.value,
+              lblInp.value,
+              Boolean(noShellChk.checked),
+              saveLockBtn
+            );
+          });
+          lockBar.appendChild(saveLockBtn);
+
+          row.appendChild(lockBar);
           sList.appendChild(row);
         });
       }
@@ -7522,6 +7769,14 @@
           return;
         }
         saveMindboardPolicyPatch({ max_piggyback_chars: Math.round(num) });
+      });
+    }
+
+    if ($("chk-mindboard-new-session-readonly")) {
+      $("chk-mindboard-new-session-readonly").addEventListener("change", function () {
+        saveMindboardPolicyPatch({
+          new_session_permission: $("chk-mindboard-new-session-readonly").checked ? "readonly" : "inherit",
+        });
       });
     }
 

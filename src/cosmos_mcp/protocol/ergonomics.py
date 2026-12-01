@@ -14,6 +14,8 @@ Strictly depends only on Python >=3.9 stdlib and `cosmos_mcp.core`.
 
 from dataclasses import dataclass
 import codecs
+import contextlib
+import contextvars
 import fnmatch
 import hashlib
 import importlib
@@ -26,7 +28,7 @@ import secrets
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from cosmos_mcp.core.config import (
     DEFAULT_CORE_TOOLS,
@@ -151,8 +153,12 @@ _DEFAULT_WORKSPACE_TARGET_TOOLS: FrozenSet[str] = frozenset(
 _DIRTY_SESSION_ID_PLACEHOLDERS: FrozenSet[str] = frozenset(
     {
         "default",
+        "main",
         "session",
         "session_id",
+        "session-1",
+        "session_1",
+        "session1",
         "none",
         "null",
         "unknown",
@@ -180,8 +186,37 @@ _DIRTY_SESSION_ID_PLACEHOLDERS: FrozenSet[str] = frozenset(
         "mcp",
         "string",
         "xxx",
+        "user",
+        "gemini",
+        "chatgpt",
+        "claude",
+        "agent",
+        "1",
+        "0",
+        "?",
     }
 )
+
+REQUIRED_CALLER_DESCRIPTION: str = (
+    "Required persistent session token ('sid-xxxxxx') for this conversation; "
+    "on your very first tool call in a new chat before receiving a token, "
+    "pass 'new' so the server issues your unique 'sid-xxxxxx' token, then pass "
+    "that exact 'sid-xxxxxx' unchanged on every subsequent tool call in this "
+    "conversation (never invent placeholders like 'default' or 'main')"
+)
+
+VALID_SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
+VALID_SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
+VALID_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+
+
+def is_dirty_session_placeholder(raw: Any) -> bool:
+    if raw is None or isinstance(raw, bool):
+        return True
+    s = str(raw).strip()
+    if not s:
+        return True
+    return s.lower() in _DIRTY_SESSION_ID_PLACEHOLDERS
 
 
 def _normalize_explicit_session_id(raw: Any) -> str:
@@ -202,12 +237,49 @@ DEFAULT_PUBLIC_MINDBOARD_POLICY: Dict[str, Any] = {
     "mode": "solo",
     "isolation": "per_workspace",
     "session_id_policy": "auto",
+    "new_session_permission": "inherit",
     "instructions_mode": "on_demand",
     "piggyback_mode": "all_tools",
     "max_piggyback_chars": 4000,
     "readonly_allow_post": True,
     "scope_guard": "record_only",
 }
+
+
+def apply_dynamic_session_id_schema(
+    schema: Dict[str, Any],
+    *,
+    mb_active: bool,
+    mb_pol: Mapping[str, Any],
+    base_name: str = "",
+) -> Dict[str, Any]:
+    """Dynamically decorate a copied tool `inputSchema` without mutating static `ToolSpec.input_schema`."""
+    mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+    sid_pol = str(mb_pol.get("session_id_policy") or "auto").strip().lower()
+    if mb_active and mb_mode == "off" and base_name not in ("think", "blackboard"):
+        props_d = schema.get("properties")
+        if isinstance(props_d, dict) and "session_id" in props_d:
+            props_d.pop("session_id", None)
+        req_l = schema.get("required")
+        if isinstance(req_l, list) and "session_id" in req_l:
+            req_clean = [x for x in req_l if x != "session_id"]
+            if req_clean:
+                schema["required"] = req_clean
+            else:
+                schema.pop("required", None)
+        return schema
+
+    if mb_active and mb_mode != "off" and sid_pol in ("required_fast", "strict"):
+        props_req = dict(schema.get("properties") or {})
+        caller_prop = dict(props_req.get("caller") or {"type": "string"})
+        caller_prop["type"] = "string"
+        caller_prop.pop("default", None)
+        caller_prop["description"] = REQUIRED_CALLER_DESCRIPTION
+        props_req["caller"] = caller_prop
+        schema["properties"] = props_req
+        existing_req = [str(x) for x in (schema.get("required") or []) if str(x) != "caller"]
+        schema["required"] = ["caller", *existing_req]
+    return schema
 
 
 def load_mindboard_module() -> Optional[Any]:
@@ -278,8 +350,13 @@ def normalize_mindboard_policy_dict(raw: Any = None) -> Dict[str, Any]:
     if isolation not in ("per_workspace", "global"):
         isolation = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["isolation"])
     sid_pol = str(src.get("session_id_policy", DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"]) or "").strip().lower()
-    if sid_pol not in ("auto", "nudge", "strict"):
+    if sid_pol not in ("auto", "nudge", "required_fast", "strict"):
         sid_pol = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"])
+    new_perm = str(
+        src.get("new_session_permission", DEFAULT_PUBLIC_MINDBOARD_POLICY["new_session_permission"]) or ""
+    ).strip().lower()
+    if new_perm not in VALID_NEW_SESSION_PERMISSIONS:
+        new_perm = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["new_session_permission"])
     instr_mode = str(src.get("instructions_mode", DEFAULT_PUBLIC_MINDBOARD_POLICY["instructions_mode"]) or "").strip().lower()
     if instr_mode not in ("off", "on_demand", "proactive"):
         instr_mode = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["instructions_mode"])
@@ -302,6 +379,7 @@ def normalize_mindboard_policy_dict(raw: Any = None) -> Dict[str, Any]:
         "mode": mode,
         "isolation": isolation,
         "session_id_policy": sid_pol,
+        "new_session_permission": new_perm,
         "instructions_mode": instr_mode,
         "piggyback_mode": pb_mode,
         "max_piggyback_chars": max_pb,
@@ -317,6 +395,7 @@ def resolve_effective_mindboard_policy(
     """Resolve normalized `mindboard_policy` dict across Seat A `ConfigPolicy`, `service.json`, and env vars."""
     merged: Dict[str, Any] = dict(DEFAULT_PUBLIC_MINDBOARD_POLICY)
     has_in_mem_mode = False
+    cfg_mb: Optional[Dict[str, Any]] = None
     if policy_obj is not None:
         cfg_mb = _read_cfg_mindboard_policy(policy_obj)
         if isinstance(cfg_mb, dict):
@@ -336,6 +415,25 @@ def resolve_effective_mindboard_policy(
             merged.update(mb_attr)
             if "mode" in mb_attr:
                 has_in_mem_mode = True
+        studio_ov = getattr(policy_obj, "_studio_mb_override", None)
+        if isinstance(studio_ov, dict):
+            merged.update(studio_ov)
+            if "mode" in studio_ov:
+                has_in_mem_mode = True
+        elif isinstance(cfg_mb, dict):
+            try:
+                import cosmos_mcp.core.config as _cfg_check
+
+                core_sids = tuple(getattr(_cfg_check, "MINDBOARD_SESSION_ID_POLICIES", ()))
+                core_defs = dict(getattr(_cfg_check, "DEFAULT_MINDBOARD_POLICY", {}))
+            except Exception:
+                core_sids = ()
+                core_defs = {}
+            if "required_fast" not in core_sids and str(cfg_mb.get("session_id_policy") or "").strip().lower() == "required_fast":
+                merged["session_id_policy"] = "required_fast"
+            if "new_session_permission" not in core_defs and "new_session_permission" in cfg_mb:
+                merged["new_session_permission"] = cfg_mb["new_session_permission"]
+
     if isinstance(policy_dict, dict) and isinstance(policy_dict.get("mindboard_policy"), dict):
         mb_d = dict(policy_dict["mindboard_policy"])
         merged.update(mb_d)
@@ -359,6 +457,619 @@ def resolve_effective_mindboard_policy(
     elif env_mode in ("off", "solo", "collab") and policy_obj is not None and not isinstance(getattr(policy_obj, "mindboard_policy", None), dict):
         merged["mode"] = env_mode
     return normalize_mindboard_policy_dict(merged)
+
+
+_FALLBACK_SESSION_STORE_LOCK = threading.RLock()
+_FALLBACK_SESSION_MEMORY: Dict[str, Dict[str, Dict[str, Any]]] = {}
+_FALLBACK_SESSION_CONFINEMENT_VAR: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "cosmos_fallback_session_confinement", default=None
+)
+
+
+def _resolve_state_root_path(state_root: Any, guard: Optional[WorkspaceGuard] = None) -> Path:
+    if state_root is not None and str(state_root).strip():
+        return Path(str(state_root)).expanduser().resolve()
+    if guard is not None:
+        return guard.effective_state_root()
+    from cosmos_mcp.core.guard import default_user_state_dir
+
+    return default_user_state_dir().resolve()
+
+
+def _fallback_store_file(st_root: Path) -> Path:
+    return st_root / "mindboard" / "session_security_profiles.json"
+
+
+def _load_fallback_profiles_unlocked(st_root: Path) -> Dict[str, Dict[str, Any]]:
+    key = os.path.normcase(str(st_root))
+    fp = _fallback_store_file(st_root)
+    if fp.is_file():
+        try:
+            raw_doc = json.loads(fp.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_doc, dict) and isinstance(raw_doc.get("sessions"), dict):
+                loaded = {
+                    str(k): dict(v)
+                    for k, v in raw_doc["sessions"].items()
+                    if isinstance(v, dict) and str(k).strip()
+                }
+                _FALLBACK_SESSION_MEMORY[key] = loaded
+                return loaded
+        except Exception:
+            pass
+    return _FALLBACK_SESSION_MEMORY.setdefault(key, {})
+
+
+def _save_fallback_profiles_unlocked(st_root: Path, profiles: Dict[str, Dict[str, Any]]) -> None:
+    key = os.path.normcase(str(st_root))
+    _FALLBACK_SESSION_MEMORY[key] = profiles
+    fp = _fallback_store_file(st_root)
+    try:
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = fp.with_name(f".tmp_sess_sec_{os.getpid()}_{secrets.token_hex(4)}.json")
+        tmp_p.write_text(json.dumps({"sessions": profiles}, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_p, fp)
+    except OSError:
+        pass
+
+
+def _normalize_roots_list(locked_roots: Any, guard: Optional[WorkspaceGuard] = None) -> List[str]:
+    if locked_roots is None:
+        return []
+    raw_items: Sequence[Any]
+    if isinstance(locked_roots, (str, Path)):
+        raw_items = [s for s in re.split(r"[;\r\n]+", str(locked_roots)) if s.strip()]
+    elif isinstance(locked_roots, Sequence):
+        raw_items = list(locked_roots)
+    else:
+        return []
+    out: List[str] = []
+    from cosmos_mcp.core.guard import canonical_realpath, expand_env_and_tilde
+
+    for item in raw_items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        p = Path(expand_env_and_tilde(s)).expanduser()
+        if not p.is_absolute() and guard is not None and guard.workspace_roots:
+            p = guard.workspace_roots[0] / p
+        try:
+            real_s = str(canonical_realpath(p))
+        except Exception:
+            real_s = str(p.resolve())
+        if real_s not in out:
+            out.append(real_s)
+    return out
+
+
+def _call_seat_a_fn(fn: Callable[..., Any], *pos_args: Any, **kw_args: Any) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*pos_args, **kw_args)
+    params = list(sig.parameters.values())
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    eff_kw = kw_args if has_var_kw else {k: v for k, v in kw_args.items() if k in sig.parameters}
+    return fn(*pos_args, **eff_kw)
+
+
+def compat_mint_and_register_session(
+    state_root: Any,
+    *,
+    prefix: str = "sid",
+    custom_label: str = "",
+    default_cwd: str = "",
+    locked_roots: Optional[Sequence[str]] = None,
+    lock_mode: str = "unlocked",
+    max_tier: Optional[str] = None,
+    allow_native_shell: bool = True,
+    issued_by: str = "server_minted",
+    new_session_permission: str = "inherit",
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> Dict[str, Any]:
+    """Delegate to Seat A `core.mindboard.mint_and_register_session` via `getattr`, with clean standalone fallback."""
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    mb_mod = load_mindboard_module()
+    fn = getattr(mb_mod, "mint_and_register_session", None) if mb_mod is not None else None
+    if callable(fn):
+        mint_kw: Dict[str, Any] = {
+            "prefix": prefix,
+            "custom_label": custom_label,
+            "default_cwd": default_cwd,
+            "locked_roots": list(locked_roots) if locked_roots is not None else None,
+            "lock_mode": lock_mode,
+            "allow_native_shell": allow_native_shell,
+            "issued_by": issued_by,
+            "new_session_permission": new_session_permission,
+            "guard": guard,
+            "isolation": isolation,
+            "workspace_root": workspace_root,
+        }
+        if max_tier is not None:
+            mint_kw["max_tier"] = max_tier
+        res = _call_seat_a_fn(fn, st_root, **mint_kw)
+        if isinstance(res, dict):
+            return dict(res)
+
+    clean_pfx = re.sub(r"[^A-Za-z0-9_-]", "", (prefix or "sid").strip()) or "sid"
+    norm_lm = str(lock_mode or "unlocked").strip().lower()
+    if norm_lm not in VALID_SESSION_LOCK_MODES:
+        norm_lm = "unlocked"
+    norm_mt = str(max_tier or "inherit").strip().lower()
+    if norm_mt not in VALID_SESSION_MAX_TIERS:
+        norm_mt = "inherit"
+    norm_new_perm = str(new_session_permission or "inherit").strip().lower()
+    if norm_new_perm == "readonly" and issued_by == "server_minted" and max_tier is None:
+        norm_mt = "readonly"
+
+    roots_norm = _normalize_roots_list(locked_roots, guard=guard)
+    cwd_norm = ""
+    if str(default_cwd or "").strip():
+        c_list = _normalize_roots_list([default_cwd], guard=guard)
+        cwd_norm = c_list[0] if c_list else str(default_cwd).strip()
+    elif roots_norm:
+        cwd_norm = roots_norm[0]
+
+    now_ts = round(time.time(), 3)
+    with _FALLBACK_SESSION_STORE_LOCK:
+        profiles = _load_fallback_profiles_unlocked(st_root)
+        sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+        while sid in profiles:
+            sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+        entry: Dict[str, Any] = {
+            "session_id": sid,
+            "issued_by": str(issued_by or "server_minted"),
+            "custom_label": str(custom_label or "").strip()[:120],
+            "default_cwd": cwd_norm,
+            "locked_roots": roots_norm,
+            "lock_mode": norm_lm,
+            "max_tier": norm_mt,
+            "allow_native_shell": bool(allow_native_shell),
+            "last_tool": "",
+            "last_target_path": "",
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        }
+        profiles[sid] = entry
+        _save_fallback_profiles_unlocked(st_root, profiles)
+        return dict(entry)
+
+
+def compat_get_session_security_profile(
+    state_root: Any,
+    session_id: Any,
+    *,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Delegate to Seat A `core.mindboard.get_session_security_profile` via `getattr`, with standalone fallback."""
+    cand = str(session_id or "").strip()
+    if not cand or cand.lower() == "new" or is_dirty_session_placeholder(cand):
+        return None
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    mb_mod = load_mindboard_module()
+    fn = getattr(mb_mod, "get_session_security_profile", None) if mb_mod is not None else None
+    if callable(fn):
+        res = _call_seat_a_fn(
+            fn,
+            st_root,
+            cand,
+            guard=guard,
+            isolation=isolation,
+            workspace_root=workspace_root,
+        )
+        return dict(res) if isinstance(res, dict) else None
+
+    with _FALLBACK_SESSION_STORE_LOCK:
+        profiles = _load_fallback_profiles_unlocked(st_root)
+        found = profiles.get(cand)
+        return dict(found) if isinstance(found, dict) else None
+
+
+def compat_update_session_lock_policy(
+    state_root: Any,
+    session_id: str,
+    *,
+    custom_label: Optional[str] = None,
+    default_cwd: Optional[str] = None,
+    locked_roots: Optional[Sequence[str]] = None,
+    lock_mode: Optional[str] = None,
+    max_tier: Optional[str] = None,
+    allow_native_shell: Optional[bool] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> Dict[str, Any]:
+    """Delegate to Seat A `core.mindboard.update_session_lock_policy` via `getattr`, with standalone fallback."""
+    sid = str(session_id or "").strip()
+    if not sid or sid.lower() == "new" or is_dirty_session_placeholder(sid):
+        raise ValueError(f"非法的会话 ID `{session_id}`。")
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    mb_mod = load_mindboard_module()
+    fn = getattr(mb_mod, "update_session_lock_policy", None) if mb_mod is not None else None
+    if callable(fn):
+        res = _call_seat_a_fn(
+            fn,
+            st_root,
+            sid,
+            custom_label=custom_label,
+            default_cwd=default_cwd,
+            locked_roots=list(locked_roots) if locked_roots is not None else None,
+            lock_mode=lock_mode,
+            max_tier=max_tier,
+            allow_native_shell=allow_native_shell,
+            guard=guard,
+            isolation=isolation,
+            workspace_root=workspace_root,
+        )
+        if isinstance(res, dict):
+            return dict(res)
+
+    now_ts = round(time.time(), 3)
+    with _FALLBACK_SESSION_STORE_LOCK:
+        profiles = _load_fallback_profiles_unlocked(st_root)
+        cur = dict(
+            profiles.get(sid)
+            or {
+                "session_id": sid,
+                "issued_by": "human_updated",
+                "custom_label": "",
+                "default_cwd": "",
+                "locked_roots": [],
+                "lock_mode": "unlocked",
+                "max_tier": "inherit",
+                "allow_native_shell": True,
+                "last_tool": "",
+                "last_target_path": "",
+                "created_at": now_ts,
+                "updated_at": now_ts,
+            }
+        )
+        if custom_label is not None:
+            cur["custom_label"] = str(custom_label).strip()[:120]
+        if locked_roots is not None:
+            cur["locked_roots"] = _normalize_roots_list(locked_roots, guard=guard)
+        if default_cwd is not None:
+            raw_dc = str(default_cwd).strip()
+            if raw_dc:
+                dc_list = _normalize_roots_list([raw_dc], guard=guard)
+                cur["default_cwd"] = dc_list[0] if dc_list else raw_dc
+            else:
+                cur["default_cwd"] = ""
+        elif locked_roots is not None and cur["locked_roots"] and not cur.get("default_cwd"):
+            cur["default_cwd"] = cur["locked_roots"][0]
+        if lock_mode is not None:
+            lm = str(lock_mode).strip().lower()
+            if lm not in VALID_SESSION_LOCK_MODES:
+                raise ValueError(f"非法的 lock_mode `{lock_mode}`（可选值：{', '.join(VALID_SESSION_LOCK_MODES)}）。")
+            cur["lock_mode"] = lm
+        if max_tier is not None:
+            mt = str(max_tier).strip().lower()
+            if mt not in VALID_SESSION_MAX_TIERS:
+                raise ValueError(f"非法的 max_tier `{max_tier}`（可选值：{', '.join(VALID_SESSION_MAX_TIERS)}）。")
+            cur["max_tier"] = mt
+        if allow_native_shell is not None:
+            cur["allow_native_shell"] = bool(allow_native_shell)
+        cur["updated_at"] = now_ts
+        profiles[sid] = cur
+        _save_fallback_profiles_unlocked(st_root, profiles)
+        return dict(cur)
+
+
+def compat_record_session_tool_activity(
+    state_root: Any,
+    session_id: str,
+    *,
+    tool_name: str = "",
+    target_path: str = "",
+    auto_anchor_cwd: bool = True,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> None:
+    """Delegate to Seat A `core.mindboard.record_session_tool_activity` via `getattr`, with standalone fallback."""
+    sid = str(session_id or "").strip()
+    if not sid or sid.lower() == "new" or is_dirty_session_placeholder(sid):
+        return
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    mb_mod = load_mindboard_module()
+    fn = getattr(mb_mod, "record_session_tool_activity", None) if mb_mod is not None else None
+    if callable(fn):
+        _call_seat_a_fn(
+            fn,
+            st_root,
+            sid,
+            tool_name=tool_name,
+            target_path=target_path,
+            auto_anchor_cwd=auto_anchor_cwd,
+            guard=guard,
+            isolation=isolation,
+            workspace_root=workspace_root,
+        )
+        return
+
+    with _FALLBACK_SESSION_STORE_LOCK:
+        profiles = _load_fallback_profiles_unlocked(st_root)
+        cur = profiles.get(sid)
+        if not isinstance(cur, dict):
+            return
+        upd = dict(cur)
+        if tool_name:
+            upd["last_tool"] = str(tool_name)
+        if target_path:
+            upd["last_target_path"] = str(target_path)
+            if auto_anchor_cwd and not str(upd.get("default_cwd") or "").strip():
+                try:
+                    tp = Path(target_path)
+                    anchor = tp if tp.is_dir() else tp.parent
+                    if anchor.exists():
+                        upd["default_cwd"] = str(anchor.resolve())
+                except OSError:
+                    pass
+        upd["updated_at"] = round(time.time(), 3)
+        profiles[sid] = upd
+        _save_fallback_profiles_unlocked(st_root, profiles)
+
+
+def compat_list_session_security_profiles(
+    state_root: Any,
+    *,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> List[Dict[str, Any]]:
+    """List registered/locked session security profiles across Seat A `core.mindboard` or standalone fallback."""
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    mb_mod = load_mindboard_module()
+    if mb_mod is not None:
+        for cand_name in ("list_session_security_profiles", "list_registered_sessions"):
+            list_fn = getattr(mb_mod, cand_name, None)
+            if callable(list_fn):
+                try:
+                    res = _call_seat_a_fn(list_fn, st_root, guard=guard, isolation=isolation, workspace_root=workspace_root)
+                    if isinstance(res, list):
+                        return [dict(x) for x in res if isinstance(x, dict)]
+                except Exception:
+                    pass
+        ov_fn = getattr(mb_mod, "get_mindboard_overview", None)
+        if callable(ov_fn):
+            try:
+                ov_res = _call_seat_a_fn(
+                    ov_fn,
+                    st_root,
+                    guard=guard,
+                    workspace_root=workspace_root,
+                    isolation=isolation,
+                    max_sessions=100,
+                    max_messages=1,
+                )
+                if isinstance(ov_res, Mapping) and isinstance(ov_res.get("sessions"), list):
+                    return [dict(x) for x in ov_res["sessions"] if isinstance(x, dict)]
+            except Exception:
+                pass
+    with _FALLBACK_SESSION_STORE_LOCK:
+        profiles = _load_fallback_profiles_unlocked(st_root)
+        items = [dict(v) for v in profiles.values() if isinstance(v, dict)]
+    items.sort(key=lambda d: float(d.get("updated_at") or d.get("created_at") or 0.0), reverse=True)
+    return items
+
+
+def _is_under_any_locked_root(cand_path: Union[str, Path], locked_roots: Sequence[str]) -> bool:
+    from cosmos_mcp.core.guard import canonical_realpath
+
+    try:
+        c_real = os.path.normcase(str(canonical_realpath(cand_path))).rstrip("\\/")
+    except Exception:
+        c_real = os.path.normcase(str(Path(cand_path).expanduser().resolve())).rstrip("\\/")
+    sep = os.sep
+    for raw_r in locked_roots:
+        try:
+            r_real = os.path.normcase(str(canonical_realpath(raw_r))).rstrip("\\/")
+        except Exception:
+            r_real = os.path.normcase(str(Path(raw_r).expanduser().resolve())).rstrip("\\/")
+        if r_real and (c_real == r_real or c_real.startswith(r_real + sep)):
+            return True
+    return False
+
+
+def _ensure_fallback_guard_gate_installed(guard: Optional[WorkspaceGuard]) -> None:
+    if guard is None or getattr(guard, "_sid_fallback_gate_installed", False):
+        return
+    prev_gate = getattr(guard, "extra_access_gate", None)
+
+    def _chained_session_gate(gate_ctx: Mapping[str, Any]) -> Optional[str]:
+        ev: Dict[str, Any] = dict(gate_ctx) if isinstance(gate_ctx, Mapping) else {}
+        kind = str(ev.get("kind") or "")
+        mode = str(ev.get("mode") or "read").strip().lower()
+        t_path = str(ev.get("path") or ev.get("target_path") or "").strip()
+        cmd_cwd = str(ev.get("cwd") or "").strip()
+        cmd_txt = str(ev.get("command") or ev.get("command_or_code") or "")
+        is_py = bool(ev.get("is_python_code", False))
+
+        if callable(prev_gate):
+            from cosmos_mcp.core.guard import _invoke_extra_access_gate
+
+            prev_err = _invoke_extra_access_gate(
+                prev_gate,
+                kind=kind,
+                target_path=t_path,
+                mode=mode,
+                command_or_code=cmd_txt,
+                cwd=cmd_cwd,
+                is_python_code=is_py,
+                tool_name=str(ev.get("tool_name") or ""),
+                extra_args=ev.get("extra_args") if isinstance(ev.get("extra_args"), dict) else None,
+            )
+            if prev_err:
+                return str(prev_err)
+        prof = _FALLBACK_SESSION_CONFINEMENT_VAR.get()
+        if not isinstance(prof, dict):
+            return None
+        sid = str(prof.get("session_id") or "")
+        lm = str(prof.get("lock_mode") or "unlocked").strip().lower()
+        roots = [str(r) for r in (prof.get("locked_roots") or ()) if str(r).strip()]
+        max_t = str(prof.get("max_tier") or "inherit").strip().lower()
+
+        if kind == "path":
+            if max_t == "readonly" and mode == "write":
+                return (
+                    f"[GUARD SESSION READONLY LOCK] (ERR_SESSION_READONLY_LOCKED): "
+                    f"Session `{sid}` is restricted to read-only access; writing `{t_path}` is denied."
+                )
+            if lm in ("write_fence", "full_jail") and roots and t_path:
+                if lm == "write_fence" and mode != "write":
+                    return None
+                if lm == "full_jail" and mode == "read":
+                    allow_tc = getattr(guard, "_is_allowed_readonly_toolchain_path", None)
+                    if callable(allow_tc):
+                        with contextlib.suppress(Exception):
+                            if allow_tc(Path(t_path)):
+                                return None
+                if not _is_under_any_locked_root(t_path, roots):
+                    return (
+                        f"[GUARD SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): "
+                        f"Session `{sid}` is confined ({lm}) to {roots}; access to `{t_path}` is denied."
+                    )
+        elif kind == "command":
+            if max_t == "readonly":
+                return (
+                    f"[GUARD SESSION READONLY LOCK] (ERR_SESSION_READONLY_LOCKED): "
+                    f"Session `{sid}` is restricted to read-only access; command execution is denied."
+                )
+            if not bool(prof.get("allow_native_shell", True)) and not is_py:
+                return (
+                    f"[GUARD SESSION SHELL DISABLED] (ERR_SESSION_SHELL_DISABLED): "
+                    f"Native shell execution is disabled for session `{sid}`."
+                )
+            if lm in ("write_fence", "full_jail") and roots:
+                if lm == "full_jail" and cmd_cwd and not _is_under_any_locked_root(cmd_cwd, roots):
+                    return (
+                        f"[GUARD SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): "
+                        f"Session `{sid}` is confined ({lm}) to {roots}; cwd `{cmd_cwd}` is outside locked roots."
+                    )
+                for rx in (_QUOTED_WIN_PATH_RE, _UNQUOTED_WIN_PATH_RE):
+                    for m_p in rx.finditer(cmd_txt):
+                        lit_p = m_p.group(1).strip()
+                        if lit_p and not _is_under_any_locked_root(lit_p, roots):
+                            if lm == "full_jail":
+                                allow_tc = getattr(guard, "_is_allowed_readonly_toolchain_path", None)
+                                if callable(allow_tc):
+                                    with contextlib.suppress(Exception):
+                                        if allow_tc(Path(lit_p)):
+                                            continue
+                                return (
+                                    f"[GUARD SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): "
+                                    f"Session `{sid}` is confined ({lm}) to {roots}; path `{lit_p}` is denied."
+                                )
+        return None
+
+    guard.extra_access_gate = _chained_session_gate
+    setattr(guard, "_sid_fallback_gate_installed", True)
+
+
+@contextlib.contextmanager
+def compat_session_confinement_scope(
+    profile: Optional[Dict[str, Any]],
+    *,
+    guard: Optional[WorkspaceGuard] = None,
+) -> Iterator[None]:
+    """Enter Seat A `core.guard.session_confinement_scope(profile)` if available, else activate fallback ContextVar gate."""
+    import cosmos_mcp.core.guard as _guard_mod
+
+    seat_a_cm = getattr(_guard_mod, "session_confinement_scope", None)
+    if callable(seat_a_cm):
+        with seat_a_cm(profile):
+            yield
+        return
+
+    if not isinstance(profile, dict):
+        yield
+        return
+
+    _ensure_fallback_guard_gate_installed(guard)
+    tok = _FALLBACK_SESSION_CONFINEMENT_VAR.set(dict(profile))
+    try:
+        yield
+    finally:
+        _FALLBACK_SESSION_CONFINEMENT_VAR.reset(tok)
+
+
+def apply_fallback_session_cwd_anchor(
+    base_name: str,
+    norm_args: Dict[str, Any],
+    profile: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """When Seat A `session_confinement_scope` is absent, anchor omitted/relative `cwd` & `path` to session `default_cwd`."""
+    if not isinstance(profile, dict):
+        return norm_args
+    import cosmos_mcp.core.guard as _guard_mod
+
+    if callable(getattr(_guard_mod, "session_confinement_scope", None)):
+        return norm_args
+    roots = [str(r) for r in (profile.get("locked_roots") or ()) if str(r).strip()]
+    anchor_str = str(profile.get("default_cwd") or (roots[0] if roots else "") or "").strip()
+    if not anchor_str:
+        return norm_args
+    anchor_p = Path(anchor_str)
+    out = dict(norm_args)
+    if base_name in ("run_command", "run_python", "bg_command", "batch_probe"):
+        raw_cwd = str(out.get("cwd") or "").strip()
+        if not raw_cwd or raw_cwd == ".":
+            out["cwd"] = str(anchor_p)
+        elif not Path(raw_cwd).expanduser().is_absolute():
+            out["cwd"] = str((anchor_p / raw_cwd).resolve())
+    for pk in ("path", "destination"):
+        if pk not in out:
+            continue
+        raw_v = str(out.get(pk) or "").strip()
+        if not raw_v:
+            if pk == "path" and base_name in ("find_files", "search_code", "code_intel"):
+                out[pk] = str(anchor_p)
+            continue
+        if raw_v == ".":
+            out[pk] = str(anchor_p)
+        else:
+            cand_p = Path(raw_v).expanduser()
+            if not cand_p.is_absolute() and not re.match(r"^[A-Za-z]:", raw_v):
+                out[pk] = str((anchor_p / cand_p).resolve())
+    return out
+
+
+def prepend_top_session_fields(payload: Any, top_fields: Dict[str, Any]) -> Any:
+    """Place `top_fields` as the very first keys of a `dict` or multimodal `list` `content[0]` JSON block."""
+    if not top_fields:
+        return payload
+    if isinstance(payload, dict):
+        rest = {k: v for k, v in payload.items() if k not in top_fields}
+        return {**top_fields, **rest}
+    if isinstance(payload, list) and payload:
+        first = payload[0]
+        if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
+            try:
+                parsed = json.loads(first["text"])
+                if isinstance(parsed, dict):
+                    rebuilt = {**top_fields, **{k: v for k, v in parsed.items() if k not in top_fields}}
+                    out_l = list(payload)
+                    out_l[0] = {**first, "text": json.dumps(rebuilt, ensure_ascii=False)}
+                    return out_l
+            except Exception:
+                pass
+        elif hasattr(first, "type") and getattr(first, "type", None) == "text" and isinstance(getattr(first, "text"), str):
+            try:
+                parsed_obj = json.loads(getattr(first, "text"))
+                if isinstance(parsed_obj, dict):
+                    rebuilt_o = {**top_fields, **{k: v for k, v in parsed_obj.items() if k not in top_fields}}
+                    out_lo = list(payload)
+                    out_lo[0] = type(first)(type="text", text=json.dumps(rebuilt_o, ensure_ascii=False))
+                    return out_lo
+            except Exception:
+                pass
+        out_ins = list(payload)
+        out_ins.insert(0, {"type": "text", "text": json.dumps({"ok": True, **top_fields}, ensure_ascii=False)})
+        return out_ins
+    return payload
 
 
 def _merge_mindboard_fields_into_payload(result: Any, extra_fields: Dict[str, Any], mb_mod: Any = None) -> Any:
@@ -1683,13 +2394,28 @@ def recognize_error_diagnostics(
     elif out.get("file_locked_by_external_app"):
         out.setdefault("error_code", "ERR_OFFICE_FILE_LOCKED")
 
-    # 2) Unified `[GUARD ...]` and `[LOCALPC ...]` prefix recognition
+    # 2) Unified `[GUARD ...]` / `[LOCALPC ...]` / `[SESSION ...]` prefix & session lock error code recognition
+    for sess_code in (
+        "ERR_SESSION_DIRECTORY_LOCKED",
+        "ERR_SESSION_READONLY_LOCKED",
+        "ERR_SESSION_SHELL_DISABLED",
+        "ERR_SESSION_ID_REQUIRED",
+    ):
+        if sess_code in err_str:
+            out["ok"] = False
+            out.setdefault("error_code", sess_code)
+            out["blocked_by_guardrail"] = True
+            out["blocked_by_session_lock"] = True
+            break
+
     if err_str and _GUARD_PREFIX_RE.search(err_str):
         out["blocked_by_guardrail"] = True
         if _TIER_BLOCK_RE.search(err_str):
             out["blocked_by_permission_tier"] = True
         if "hint" not in out:
-            if out.get("blocked_by_permission_tier"):
+            if out.get("blocked_by_session_lock"):
+                out["hint"] = "Target path or command is restricted by this session's directory/permission lock; stay within the locked folder."
+            elif out.get("blocked_by_permission_tier"):
                 out["hint"] = "Operation requires a higher permission tier; stick to read-only inspection tools in L1."
             elif "SANDBOX" in err_str.upper():
                 raw_h = f"Target is outside allowed workspace roots; inspect allowed paths via {prefix}_get_status or {prefix}_find_files."
@@ -2437,40 +3163,37 @@ class SessionSidebandTracker(ExecutionHook):
             return out_payload
 
     def before_call(self, ctx: ToolCallContext) -> Optional[Dict[str, Any]]:
-        if is_mindboard_configured_or_available(self._policy or getattr(self._guard, "policy", None)):
+        if not getattr(ctx, "_session_handshake_handled", False) and is_mindboard_configured_or_available(
+            self._policy or getattr(self._guard, "policy", None)
+        ):
             mb_pol = self._resolve_mindboard_policy()
-            if (
-                str(mb_pol.get("mode") or "solo").strip().lower() != "off"
-                and str(mb_pol.get("session_id_policy") or "auto").strip().lower() == "strict"
-            ):
-                if self._is_ctx_mutating_or_exec(ctx):
-                    raw_sid = getattr(ctx, "session_id", "") or ctx.arguments.get("session_id")
-                    mb_mod = load_mindboard_module()
-                    extract_fn = getattr(mb_mod, "extract_usable_caller_id", None) if mb_mod is not None else None
-                    if callable(extract_fn):
-                        try:
-                            eff_sid = str(extract_fn(raw_sid, ctx.caller) or "").strip()
-                        except TypeError:
-                            eff_sid = _normalize_explicit_session_id(raw_sid) or _normalize_explicit_session_id(ctx.caller)
-                    else:
-                        eff_sid = _normalize_explicit_session_id(raw_sid) or _normalize_explicit_session_id(ctx.caller)
-                    if not eff_sid:
-                        mint_fn = (
-                            getattr(mb_mod, "mint_session_id", None)
-                            or getattr(mb_mod, "mint_short_session_id", None)
-                        ) if mb_mod is not None else None
-                        suggested = str(mint_fn()) if callable(mint_fn) else f"s-{secrets.token_hex(3)}"
-                        eff_pfx = ctx.prefix or "pc"
-                        return {
-                            "ok": False,
-                            "error_code": "ERR_SESSION_ID_REQUIRED",
-                            "tool": ctx.resolved_name,
-                            "suggested_session_id": suggested,
-                            "error": (
-                                f"[SESSION_ID REQUIRED]: `mindboard_policy.session_id_policy='strict'` requires an explicit `session_id` "
-                                f"on `{ctx.resolved_name}` (pass `session_id='{suggested}'` or call `{eff_pfx}_think(session_id='new', scope='...')` first)."
-                            ),
-                        }
+            mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
+            sid_pol = str(mb_pol.get("session_id_policy") or "auto").strip().lower()
+            if mb_mode != "off" and sid_pol == "strict":
+                cand = str(ctx.caller or getattr(ctx, "session_id", "") or ctx.arguments.get("session_id") or "").strip()
+                st_root = self._guard.effective_state_root() if self._guard is not None else None
+                prof = compat_get_session_security_profile(st_root, cand, guard=self._guard)
+                if prof is None:
+                    minted = compat_mint_and_register_session(
+                        st_root,
+                        prefix="sid",
+                        issued_by="server_minted",
+                        new_session_permission=str(mb_pol.get("new_session_permission") or "inherit"),
+                        guard=self._guard,
+                    )
+                    sid = str(minted["session_id"])
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_SESSION_ID_REQUIRED",
+                        "tool": ctx.resolved_name,
+                        "assigned_session_id": sid,
+                        "suggested_session_id": sid,
+                        "error": (
+                            f"[SESSION_ID REQUIRED] (ERR_SESSION_ID_REQUIRED): Server assigned persistent session token "
+                            f"`{sid}` for this conversation. Retry `{ctx.resolved_name}` immediately with `caller='{sid}'`, "
+                            f"and pass `caller='{sid}'` unchanged on every subsequent tool call in this conversation."
+                        ),
+                    }
         if ctx.base_name != "write_file":
             return None
         raw_path = str(ctx.arguments.get("path") or "").strip()

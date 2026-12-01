@@ -137,7 +137,10 @@ def resolve_env_project_rules_mode() -> Optional[str]:
 
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
-MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "strict")
+MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "required_fast", "strict")
+MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
+SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
 MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
 MINDBOARD_PIGGYBACK_MODES: Tuple[str, ...] = ("all_tools", "mindboard_only", "off")
 MINDBOARD_SCOPE_GUARDS: Tuple[str, ...] = ("record_only", "lock_initial")
@@ -160,6 +163,7 @@ DEFAULT_MINDBOARD_POLICY: Dict[str, Any] = {
     "mode": "solo",
     "isolation": "per_workspace",
     "session_id_policy": "auto",
+    "new_session_permission": "inherit",
     "instructions_mode": "on_demand",
     "piggyback_mode": "all_tools",
     "max_piggyback_chars": 4000,
@@ -205,6 +209,7 @@ def _normalize_mindboard_dict_fields(
     enum_specs: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         ("isolation", MINDBOARD_ISOLATION_MODES),
         ("session_id_policy", MINDBOARD_SESSION_ID_POLICIES),
+        ("new_session_permission", MINDBOARD_NEW_SESSION_PERMISSIONS),
         ("instructions_mode", MINDBOARD_INSTRUCTIONS_MODES),
         ("piggyback_mode", MINDBOARD_PIGGYBACK_MODES),
         ("scope_guard", MINDBOARD_SCOPE_GUARDS),
