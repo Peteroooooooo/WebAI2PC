@@ -49,6 +49,7 @@ from cosmos_mcp.core.guard import (
     WorkspaceGuard,
     _READONLY_CALL_CTX,
     canonical_realpath,
+    get_active_session_confinement,
     normalize_tier,
     strip_file_uri,
 )
@@ -3096,6 +3097,25 @@ class BrowserPackPlugin:
         eff_prefix = self._effective_prefix()
         ws_root = self._effective_workspace_root()
         act = (action or "snapshot").strip().lower()
+        sess_conf = get_active_session_confinement()
+        if (
+            sess_conf is not None
+            and str(sess_conf.get("lock_mode") or "").strip().lower() == "full_jail"
+            and not bool(sess_conf.get("allow_native_shell", True))
+        ):
+            sid_lbl = str(sess_conf.get("session_id") or "current")
+            return {
+                "ok": False,
+                "pack": "browser",
+                "action": act,
+                "blocked_by_guardrail": True,
+                "blocked_by_session_lock": True,
+                "error_code": "ERR_SESSION_DIRECTORY_LOCKED",
+                "error": (
+                    f"[SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): `{eff_prefix}_browser_use` is disabled "
+                    f"when session `{sid_lbl}` is confined in `full_jail` with `allow_native_shell=False`."
+                ),
+            }
         if act not in BROWSER_USE_ACTIONS:
             return {
                 "ok": False,

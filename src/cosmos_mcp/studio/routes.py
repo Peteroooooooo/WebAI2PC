@@ -6051,8 +6051,17 @@ def mount_standalone_status_ui(
                         else ("读放开·写锁死" if mint_lm == "write_fence" else "默认目录锚定")
                     )
                 )
+                auto_upgraded_sid_pol = False
+                if (mint_lm != "unlocked" or mint_mt == "readonly") and str(
+                    mb_pol.get("session_id_policy") or "auto"
+                ).strip().lower() in ("auto", "nudge"):
+                    mb_pol = _save_mindboard_policy(policy, {"session_id_policy": "required_fast"})
+                    auto_upgraded_sid_pol = True
+
+                raw_host = str(data.get("host") or "gemini").strip().lower()
+                wake_prefix = (chr(64) + "WebAI2PC ") if raw_host == "chatgpt" else (chr(64) + "Cosmos ")
                 wake_prompt = (
-                    f"本对话已绑定本地目录锁定会话（{mode_zh}：{mint_roots[0]}），"
+                    f"{wake_prefix}本对话已绑定本地目录锁定会话（{mode_zh}：{mint_roots[0]}），"
                     f"请在本次及后续所有工具调用中原样传入 caller=\"{sid}\"（切勿改传 'new' 或其他占位值）。"
                     f"请先调用 {eff_pfx}_get_status(caller=\"{sid}\") 核验会话与工作目录。"
                 )
@@ -6063,6 +6072,9 @@ def mount_standalone_status_ui(
                     max_sessions=30,
                     max_messages=30,
                 )
+                mint_msg = f"已为「{folder_name}」预建锁定会话 {sid}，唤醒提示词已复制"
+                if auto_upgraded_sid_pol:
+                    mint_msg += "（已同步开启快速强制领号以防未带号调用绕过目录锁）"
                 return _json_with_optional_cookie(
                     {
                         "ok": True,
@@ -6070,8 +6082,10 @@ def mount_standalone_status_ui(
                         "session_id": sid,
                         "session": minted_prof,
                         "wake_prompt": wake_prompt,
+                        "mindboard_policy": mb_pol,
+                        "auto_upgraded_session_id_policy": auto_upgraded_sid_pol,
                         "overview": overview_doc,
-                        "message": f"已为「{folder_name}」预建锁定会话 {sid}，唤醒提示词已复制",
+                        "message": mint_msg,
                     },
                     request,
                     minted,
@@ -6118,6 +6132,15 @@ def mount_standalone_status_ui(
                 headers={"Cache-Control": "no-store"},
             )
 
+        auto_upgraded_upd = False
+        upd_res_lm = str(updated_prof.get("lock_mode") or "unlocked").strip().lower()
+        upd_res_mt = str(updated_prof.get("max_tier") or "inherit").strip().lower()
+        if (upd_res_lm != "unlocked" or upd_res_mt == "readonly") and str(
+            mb_pol.get("session_id_policy") or "auto"
+        ).strip().lower() in ("auto", "nudge"):
+            mb_pol = _save_mindboard_policy(policy, {"session_id_policy": "required_fast"})
+            auto_upgraded_upd = True
+
         overview_doc = _collect_mindboard_overview(
             policy,
             mb_pol,
@@ -6125,14 +6148,19 @@ def mount_standalone_status_ui(
             max_sessions=30,
             max_messages=30,
         )
+        upd_msg = f"已保存会话「{sid_upd}」的目录锁定与权限设置"
+        if auto_upgraded_upd:
+            upd_msg += "（已同步开启快速强制领号以防未带号调用绕过目录锁）"
         return _json_with_optional_cookie(
             {
                 "ok": True,
                 "action": "update",
                 "session_id": sid_upd,
                 "session": updated_prof,
+                "mindboard_policy": mb_pol,
+                "auto_upgraded_session_id_policy": auto_upgraded_upd,
                 "overview": overview_doc,
-                "message": f"已保存会话「{sid_upd}」的目录锁定与权限设置",
+                "message": upd_msg,
             },
             request,
             minted,

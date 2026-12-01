@@ -617,6 +617,7 @@ def _spawn_via_wmi_win32_process(
             errors="replace",
             timeout=25.0,
             env=child_env,
+            close_fds=True,
             creationflags=CREATE_NO_WINDOW,
         )
         if res.returncode == 0:
@@ -816,7 +817,16 @@ def probe_local_healthz(port: int, timeout_sec: float = 4.0) -> Optional[Dict[st
     if not port or int(port) <= 0:
         return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    tcp_probe_sec = min(0.25, max(0.05, float(timeout_sec)))
     for attempt in range(2):
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=tcp_probe_sec):
+                pass
+        except OSError:
+            if attempt == 0:
+                time.sleep(0.08)
+                continue
+            return None
         req = urllib.request.Request(
             f"http://127.0.0.1:{int(port)}/healthz",
             headers={"Accept": "application/json", "Host": f"127.0.0.1:{int(port)}"},
@@ -1635,10 +1645,11 @@ def spawn_detached_daemon(
     if no_tray:
         env["COSMOS_NO_TRAY"] = "1"
     upstream_repo_src = resolve_upstream_repo_src(st_root)
+    synced_app_src: Optional[Path] = None
     if upstream_repo_src is not None:
         env["COSMOS_REPO_SRC"] = str(upstream_repo_src)
-        sync_repo_src_to_app_src(st_root, explicit_restart=clear_user_stop)
-    persisted_src = resolve_persisted_src_dir(st_root)
+        synced_app_src = sync_repo_src_to_app_src(st_root, explicit_restart=clear_user_stop)
+    persisted_src = synced_app_src or resolve_persisted_src_dir(st_root)
     if persisted_src is not None:
         existing_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{persisted_src}{os.pathsep}{existing_pp}" if existing_pp else str(persisted_src)
@@ -1687,19 +1698,24 @@ def spawn_detached_daemon(
             spawned_pid = int(proc.pid)
 
     deadline = time.monotonic() + max(1.0, float(wait_ready_sec))
+    first_healthz_ts: Optional[float] = None
     while time.monotonic() < deadline:
         live = detect_running_instance(st_root, eff_p)
         if live.get("healthz_ok"):
+            if first_healthz_ts is None:
+                first_healthz_ts = time.monotonic()
             if eff_mode in ("cloudflare", "trycloudflare", "cloudflare_token", "public_gateway", "openssh", "srv_us"):
                 pub_u = str(live.get("public_url") or "")
                 last_err = str(live.get("last_error") or "")
                 if pub_u.startswith("https://") or "tunnel error" in last_err.lower():
                     return {"ok": True, "spawned_pid": spawned_pid, **live}
+                if (time.monotonic() - first_healthz_ts) >= min(5.0, max(1.5, float(wait_ready_sec) * 0.4)):
+                    return {"ok": True, "spawned_pid": spawned_pid, **live}
             else:
                 return {"ok": True, "spawned_pid": spawned_pid, **live}
         if spawned_pid > 0 and not is_raw_pid_alive(spawned_pid):
             break
-        time.sleep(0.25)
+        time.sleep(0.2)
 
     live_final = detect_running_instance(st_root, eff_p)
     return {
@@ -5000,6 +5016,7 @@ class StandaloneSupervisorLoop:
                 stderr=subprocess.STDOUT,
                 cwd=str(self.state_root),
                 env=env,
+                close_fds=True,
                 creationflags=_popen_flags(),
             )
         self._server_create_token = get_process_create_token(int(proc.pid))
@@ -5398,6 +5415,7 @@ def _cli_entry() -> int:
             _WMI_STDIO_HANDLE = lf_path.open("a", encoding="utf-8", errors="replace", buffering=1)
             sys.stdout = _WMI_STDIO_HANDLE
             sys.stderr = _WMI_STDIO_HANDLE
+            sys.stdin = open(os.devnull, "r", encoding="utf-8")
         except Exception:
             pass
 

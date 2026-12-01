@@ -3345,11 +3345,34 @@ def undo_edit(
 
     raw_p = str(path or "").strip()
     if not raw_p:
-        ws_roots = _ws_roots_list(g)
-        probe_target = str(ws_roots[0] if ws_roots else Path.cwd())
-        g_err = g.check_path_access(probe_target, mode="write", tool_name="undo_edit")
-        if g_err:
-            return {"ok": False, "blocked_by_guardrail": True, "error": g_err}
+        sess_anchor = (
+            g._resolve_session_default_anchor()
+            if callable(getattr(g, "_resolve_session_default_anchor", None))
+            else None
+        )
+        if sess_anchor is None:
+            ws_roots = _ws_roots_list(g)
+            probe_target = str(ws_roots[0] if ws_roots else Path.cwd())
+            g_err = g.check_path_access(probe_target, mode="write", tool_name="undo_edit")
+            if g_err:
+                err_d: Dict[str, Any] = {"ok": False, "blocked_by_guardrail": True, "error": g_err}
+                if "ERR_SESSION_DIRECTORY_LOCKED" in g_err:
+                    err_d["error_code"] = "ERR_SESSION_DIRECTORY_LOCKED"
+                    err_d["blocked_by_session_lock"] = True
+                elif "ERR_SESSION_READONLY_LOCKED" in g_err:
+                    err_d["error_code"] = "ERR_SESSION_READONLY_LOCKED"
+                    err_d["blocked_by_session_lock"] = True
+                return err_d
+        else:
+            g_ro_err = g.check_path_access(str(sess_anchor), mode="write", tool_name="undo_edit")
+            if g_ro_err and "ERR_SESSION_READONLY_LOCKED" in g_ro_err:
+                return {
+                    "ok": False,
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "error_code": "ERR_SESSION_READONLY_LOCKED",
+                    "error": g_ro_err,
+                }
         return _call_with_ws_roots(
             _tx_undo_last_edit,
             "",
@@ -3430,11 +3453,21 @@ def restore_trash(
     if act != "list":
         if normalize_tier(g.tier) == "L1":
             return _readonly_tier_denied("restore_trash", act)
-        ws_roots = _ws_roots_list(g)
-        probe_target = str(ws_roots[0] if ws_roots else Path.cwd())
-        g_err = g.check_path_access(probe_target, mode="write", tool_name="restore_trash")
-        if g_err:
-            return {"ok": False, "blocked_by_guardrail": True, "error": g_err}
+        sess_anchor = (
+            g._resolve_session_default_anchor()
+            if callable(getattr(g, "_resolve_session_default_anchor", None))
+            else None
+        )
+        if sess_anchor is not None:
+            g_ro_err = g.check_path_access(str(sess_anchor), mode="write", tool_name="restore_trash")
+            if g_ro_err and "ERR_SESSION_READONLY_LOCKED" in g_ro_err:
+                return {
+                    "ok": False,
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "error_code": "ERR_SESSION_READONLY_LOCKED",
+                    "error": g_ro_err,
+                }
     return _call_with_ws_roots(
         _tx_restore_trash_item,
         guard=g,

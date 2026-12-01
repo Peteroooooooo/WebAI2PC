@@ -47,6 +47,7 @@ from cosmos_mcp.core.guard import (
     DEFAULT_GUARD,
     WorkspaceGuard,
     canonical_realpath,
+    get_active_session_confinement,
     normalize_tier,
     strip_file_uri,
 )
@@ -3790,6 +3791,25 @@ class CuaWindowPackPlugin:
         short_tier, restrict_l3, ws_roots = self._resolve_runtime_scope()
         ws_primary = str(ws_roots[0]) if ws_roots else str(Path.cwd())
         act = (action or "list_windows").strip().lower()
+        sess_conf = get_active_session_confinement()
+        if (
+            sess_conf is not None
+            and str(sess_conf.get("lock_mode") or "").strip().lower() == "full_jail"
+            and not bool(sess_conf.get("allow_native_shell", True))
+        ):
+            sid_lbl = str(sess_conf.get("session_id") or "current")
+            return {
+                "ok": False,
+                "pack": "cua",
+                "action": act,
+                "blocked_by_guardrail": True,
+                "blocked_by_session_lock": True,
+                "error_code": "ERR_SESSION_DIRECTORY_LOCKED",
+                "error": (
+                    f"[SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): `{eff_prefix}_cua_window` is disabled "
+                    f"when session `{sid_lbl}` is confined in `full_jail` with `allow_native_shell=False`."
+                ),
+            }
 
         if act not in CUA_WINDOW_ACTIONS:
             return {

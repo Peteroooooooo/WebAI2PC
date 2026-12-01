@@ -2343,11 +2343,26 @@ def _infer_auto_anchor_cwd(target_path: str, *, guard: Optional[WorkspaceGuard] 
         expanded = expand_env_and_tilde(raw_t)
         p = Path(expanded)
         if not p.is_absolute():
-            if guard is not None and guard.workspace_roots:
-                p = guard.workspace_roots[0] / p
+            if guard is not None and callable(getattr(guard, "normalize_target_path", None)):
+                rp = guard.normalize_target_path(raw_t)
+            elif guard is not None:
+                sess_anchor = (
+                    guard._resolve_session_default_anchor()
+                    if callable(getattr(guard, "_resolve_session_default_anchor", None))
+                    else None
+                )
+                base_root = (
+                    sess_anchor
+                    if sess_anchor is not None
+                    else (guard.workspace_roots[0] if guard.workspace_roots else None)
+                )
+                if base_root is None:
+                    return ""
+                rp = canonical_realpath(base_root / p)
             else:
                 return ""
-        rp = canonical_realpath(p)
+        else:
+            rp = canonical_realpath(p)
         cand_dir: Optional[Path] = None
         if rp.is_dir():
             cand_dir = rp
@@ -2355,9 +2370,13 @@ def _infer_auto_anchor_cwd(target_path: str, *, guard: Optional[WorkspaceGuard] 
             cand_dir = canonical_realpath(rp.parent)
         if cand_dir is None:
             return ""
-        if guard is not None and guard.restrict_to_workspace and guard.workspace_roots:
-            if not guard._is_under_any_workspace(cand_dir):
-                return ""
+        if guard is not None:
+            if guard.restrict_to_workspace and guard.workspace_roots:
+                if not guard._is_under_any_workspace(cand_dir):
+                    return ""
+            if callable(getattr(guard, "check_path_access", None)):
+                if guard.check_path_access(str(cand_dir), mode="read") is not None:
+                    return ""
         return str(cand_dir)
     except Exception:
         return ""

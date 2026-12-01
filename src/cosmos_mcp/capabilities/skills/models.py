@@ -377,6 +377,18 @@ class SkillsConfig:
 
     @property
     def workspace_roots(self) -> Tuple[Path, ...]:
+        try:
+            from cosmos_mcp.core.guard import get_active_session_confinement
+
+            s_conf = get_active_session_confinement()
+            if (
+                isinstance(s_conf, dict)
+                and str(s_conf.get("lock_mode") or "").strip().lower() == "full_jail"
+                and s_conf.get("locked_roots")
+            ):
+                return _coerce_path_tuple(s_conf.get("locked_roots"))
+        except Exception:
+            pass
         pol = self._refresh_policy()
         if pol is not None:
             pol_roots = _coerce_path_tuple(getattr(pol, "workspace_roots", ()))
@@ -413,6 +425,18 @@ class SkillsConfig:
 
     @property
     def restrict_to_workspaces(self) -> bool:
+        try:
+            from cosmos_mcp.core.guard import get_active_session_confinement
+
+            s_conf = get_active_session_confinement()
+            if (
+                isinstance(s_conf, dict)
+                and str(s_conf.get("lock_mode") or "").strip().lower() == "full_jail"
+                and s_conf.get("locked_roots")
+            ):
+                return True
+        except Exception:
+            pass
         if self._explicit_restrict_to_workspaces is not None:
             return self._explicit_restrict_to_workspaces
         pol = self._refresh_policy()
@@ -432,6 +456,18 @@ class SkillsConfig:
 
     @property
     def auto_discover_host_roots(self) -> bool:
+        try:
+            from cosmos_mcp.core.guard import get_active_session_confinement
+
+            s_conf = get_active_session_confinement()
+            if (
+                isinstance(s_conf, dict)
+                and str(s_conf.get("lock_mode") or "").strip().lower() == "full_jail"
+                and s_conf.get("locked_roots")
+            ):
+                return False
+        except Exception:
+            pass
         if self._explicit_auto_discover_host_roots is not None:
             return self._explicit_auto_discover_host_roots
         pol = self._refresh_policy()

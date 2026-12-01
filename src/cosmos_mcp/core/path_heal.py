@@ -401,12 +401,22 @@ def heal_and_resolve_path(
     """
     raw_in = str(raw_path or "").strip()
     if not raw_in:
-        if mode == "read" and guard.workspace_roots:
-            default_ws = guard.workspace_roots[0]
-            g_err = guard.check_path_access(str(default_ws), mode=mode, tool_name=tool_name)
-            if g_err:
-                return {"ok": False, "blocked_by_guardrail": True, "path": default_ws, "error": g_err}
-            return {"ok": True, "path": default_ws, "healed": False, "healed_note": ""}
+        if mode == "read":
+            sess_anchor = (
+                guard._resolve_session_default_anchor()
+                if callable(getattr(guard, "_resolve_session_default_anchor", None))
+                else None
+            )
+            default_ws = (
+                sess_anchor
+                if sess_anchor is not None
+                else (guard.workspace_roots[0] if guard.workspace_roots else None)
+            )
+            if default_ws is not None:
+                g_err = guard.check_path_access(str(default_ws), mode=mode, tool_name=tool_name)
+                if g_err:
+                    return {"ok": False, "blocked_by_guardrail": True, "path": default_ws, "error": g_err}
+                return {"ok": True, "path": default_ws, "healed": False, "healed_note": ""}
         return {"ok": False, "path": None, "error": "Target `path` is required and cannot be empty."}
 
     raw_guard_err = guard.check_path_access(raw_in, mode=mode, tool_name=tool_name)

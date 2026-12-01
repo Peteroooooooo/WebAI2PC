@@ -2060,20 +2060,28 @@ def _check_tx_write_paths(
             }
         if guard is not None and callable(getattr(guard, "check_path_access", None)):
             try:
-                g_err = guard.check_path_access(cand_p, mode="write", tool_name=tool_name)
+                g_err = guard.check_path_access(str(cand_p), mode="write", tool_name=tool_name)
             except TypeError:
-                g_err = guard.check_path_access(cand_p, "write")
+                g_err = guard.check_path_access(str(cand_p), "write")
             except Exception as exc:
                 g_err = f"[GUARD WORKSPACE SANDBOX]: {exc}"
             if g_err:
-                return {
+                err_str = str(g_err)
+                err_out: Dict[str, Any] = {
                     "ok": False,
                     "action": action_label,
                     "blocked_by_guardrail": True,
                     "path": str(cand_p),
                     "original_path": str(cand_p),
-                    "error": str(g_err),
+                    "error": err_str,
                 }
+                if "ERR_SESSION_DIRECTORY_LOCKED" in err_str:
+                    err_out["error_code"] = "ERR_SESSION_DIRECTORY_LOCKED"
+                    err_out["blocked_by_session_lock"] = True
+                elif "ERR_SESSION_READONLY_LOCKED" in err_str:
+                    err_out["error_code"] = "ERR_SESSION_READONLY_LOCKED"
+                    err_out["blocked_by_session_lock"] = True
+                return err_out
     return None
 
 
@@ -2113,7 +2121,17 @@ def restore_trash_item(
                 if isinstance(raw_list, list):
                     loaded_sources.append((idx_p, [r for r in raw_list if isinstance(r, dict)]))
 
-    def _collect_valid_items() -> List[Dict[str, Any]]:
+    def _guard_allows(target_p: Path, mode: str, tool_nm: str) -> bool:
+        if guard is None or not callable(getattr(guard, "check_path_access", None)):
+            return True
+        try:
+            return guard.check_path_access(str(target_p), mode=mode, tool_name=tool_nm) is None
+        except TypeError:
+            return guard.check_path_access(str(target_p), mode) is None
+        except Exception:
+            return False
+
+    def _collect_valid_items(*, filter_read: bool = False, filter_write: bool = False) -> List[Dict[str, Any]]:
         seen_ids: set[str] = set()
         merged: List[Dict[str, Any]] = []
         for _, records in loaded_sources:
@@ -2126,6 +2144,10 @@ def restore_trash_item(
                 is_lnk = bool(rec.get("is_link_or_junction"))
                 orig_p_c = Path(os.path.abspath(orig_str)) if is_lnk else Path(orig_str).resolve()
                 if allowed_roots and not any(_is_under_dir(orig_p_c, ws_r) for ws_r in allowed_roots):
+                    continue
+                if filter_read and not _guard_allows(orig_p_c, "read", "restore_trash"):
+                    continue
+                if filter_write and not _guard_allows(orig_p_c, "write", "restore_trash"):
                     continue
                 trash_p_c = Path(trash_str).resolve()
                 if not trash_p_c.exists() and not trash_p_c.is_symlink():
@@ -2153,7 +2175,7 @@ def restore_trash_item(
         return merged
 
     if act == "list":
-        merged_all = _collect_valid_items()
+        merged_all = _collect_valid_items(filter_read=True)
         cap = max(1, min(200, int(limit)))
         return {
             "ok": True,
@@ -2166,8 +2188,32 @@ def restore_trash_item(
     if not tid:
         return {"ok": False, "error": "Please provide trash_id (or 'latest') when action='restore'"}
     if tid.lower() == "latest":
-        items_latest = _collect_valid_items()
+        has_sess_lock = False
+        try:
+            from cosmos_mcp.core.guard import get_active_session_confinement
+
+            s_conf = get_active_session_confinement()
+            has_sess_lock = (
+                isinstance(s_conf, dict)
+                and str(s_conf.get("lock_mode") or "unlocked").strip().lower() in ("write_fence", "full_jail")
+                and bool(s_conf.get("locked_roots"))
+            )
+        except Exception:
+            has_sess_lock = False
+        items_latest = _collect_valid_items(filter_write=has_sess_lock)
         if not items_latest:
+            all_unfiltered = _collect_valid_items(filter_read=True, filter_write=False)
+            if all_unfiltered and guard is not None:
+                cand_blocked = Path(str(all_unfiltered[0]["original_path"]))
+                blk_err = _check_tx_write_paths(
+                    [cand_blocked],
+                    allowed_roots=allowed_roots,
+                    guard=guard,
+                    action_label="restore",
+                    tool_name="restore_trash",
+                )
+                if blk_err is not None:
+                    return blk_err
             return {"ok": False, "error": "当前回收站没有可恢复的文件"}
         restorable_latest = [it for it in items_latest if not it.get("is_link_or_junction")]
         if not restorable_latest:
@@ -2420,6 +2466,29 @@ def undo_last_edit(
     )
     allowed_undo_dirs = set(cand_bases)
 
+    has_sess_dir_lock = False
+    try:
+        from cosmos_mcp.core.guard import get_active_session_confinement
+
+        s_conf_u = get_active_session_confinement()
+        has_sess_dir_lock = (
+            isinstance(s_conf_u, dict)
+            and str(s_conf_u.get("lock_mode") or "unlocked").strip().lower() in ("write_fence", "full_jail")
+            and bool(s_conf_u.get("locked_roots"))
+        )
+    except Exception:
+        has_sess_dir_lock = False
+
+    def _can_guard_write(cand_p: Path) -> bool:
+        if not has_sess_dir_lock or guard is None or not callable(getattr(guard, "check_path_access", None)):
+            return True
+        try:
+            return guard.check_path_access(str(cand_p), mode="write", tool_name="undo_edit") is None
+        except TypeError:
+            return guard.check_path_access(str(cand_p), "write") is None
+        except Exception:
+            return False
+
     with _UNDO_LOCK:
         if act == "redo":
             chosen_base: Optional[Path] = None
@@ -2457,7 +2526,13 @@ def undo_last_edit(
                         cp = Path(str(cand_k)).resolve()
                         if allowed_roots and not any(_is_under_dir(cp, ws_r) for ws_r in allowed_roots):
                             continue
-                        sk = (int(cand_h[0].get("ts") or 0), int(cand_h[0].get("op_seq") or 0))
+                        if not _can_guard_write(cp):
+                            continue
+                        top_redo_r = cand_h[0]
+                        if top_redo_r.get("op") in ("move", "rename") and top_redo_r.get("src_path"):
+                            if not _can_guard_write(Path(str(top_redo_r["src_path"])).resolve()):
+                                continue
+                        sk = (int(top_redo_r.get("ts") or 0), int(top_redo_r.get("op_seq") or 0))
                         if sk > best_redo_sort:
                             best_redo_sort = sk
                             chosen_base = base_d
@@ -2721,6 +2796,11 @@ def undo_last_edit(
                     cp = Path(os.path.abspath(str(cand_k))) if top_r.get("is_link_or_junction") else Path(str(cand_k)).resolve()
                     if allowed_roots and not any(_is_under_dir(cp, ws_r) for ws_r in allowed_roots):
                         continue
+                    if not _can_guard_write(cp):
+                        continue
+                    if top_r.get("op") in ("move", "rename") and top_r.get("src_path"):
+                        if not _can_guard_write(Path(str(top_r["src_path"])).resolve()):
+                            continue
                     sk = (int(top_r.get("ts") or 0), int(top_r.get("op_seq") or 0))
                     if sk > best_sort:
                         best_sort = sk
@@ -3140,6 +3220,15 @@ def list_undo_snapshots(
             orig_p = Path(orig_str).resolve()
             if allowed_roots and not any(_is_under_dir(orig_p, ws_r) for ws_r in allowed_roots):
                 continue
+            if guard is not None and callable(getattr(guard, "check_path_access", None)):
+                try:
+                    rd_err = guard.check_path_access(str(orig_p), mode="read", tool_name="manage_files")
+                except TypeError:
+                    rd_err = guard.check_path_access(str(orig_p), "read")
+                except Exception:
+                    rd_err = "blocked"
+                if rd_err is not None:
+                    continue
             norm_k = os.path.normcase(str(orig_p))
             if norm_k in seen_norm:
                 continue
@@ -3173,7 +3262,18 @@ def list_undo_snapshots(
                 "_sort_key": (int(latest.get("ts") or 0), int(latest.get("op_seq") or 0)),
             }
             if op_kind in ("move", "rename") and latest.get("src_path"):
-                entry_d["src_path"] = str(latest["src_path"])
+                src_s = str(latest["src_path"])
+                if guard is not None and callable(getattr(guard, "check_path_access", None)):
+                    try:
+                        src_rd_err = guard.check_path_access(src_s, mode="read", tool_name="manage_files")
+                    except TypeError:
+                        src_rd_err = guard.check_path_access(src_s, "read")
+                    except Exception:
+                        src_rd_err = "blocked"
+                    if src_rd_err is None:
+                        entry_d["src_path"] = src_s
+                else:
+                    entry_d["src_path"] = src_s
             if op_kind == "trash" and latest.get("trash_id"):
                 entry_d["trash_id"] = str(latest["trash_id"])
             entries.append(entry_d)

@@ -42,7 +42,12 @@ from cosmos_mcp.core.config import (
 from cosmos_mcp.core.contracts import ExecutionHook, SafetyBand, ToolCallContext
 from cosmos_mcp.core.fs_io import check_office_or_os_file_lock
 from cosmos_mcp.core.fs_tx import find_office_temp_lock_file
-from cosmos_mcp.core.guard import PROJECT_SECRET_REDACT_PATTERNS, WorkspaceGuard, redact_sensitive_output
+from cosmos_mcp.core.guard import (
+    PROJECT_SECRET_REDACT_PATTERNS,
+    WorkspaceGuard,
+    get_active_session_confinement,
+    redact_sensitive_output,
+)
 
 MVCC_WINDOW_SEC = 300.0
 LIST_TOOLS_DEBOUNCE_SEC = 3.5
@@ -3346,19 +3351,33 @@ class SessionSidebandTracker(ExecutionHook):
                         pol_snap = dict(self._policy_getter() or {})
                     except Exception:
                         pol_snap = {}
+                sess_conf_st = get_active_session_confinement()
+                is_jail_st = (
+                    isinstance(sess_conf_st, dict)
+                    and str(sess_conf_st.get("lock_mode") or "").strip().lower() == "full_jail"
+                    and bool(sess_conf_st.get("locked_roots"))
+                )
                 ws_roots_snap = (
-                    pol_snap.get("workspace_roots")
-                    or enriched.get("workspace_roots")
-                    or ([str(p) for p in self._guard.workspace_roots] if self._guard is not None else [])
+                    (enriched.get("workspace_roots") or list(sess_conf_st.get("locked_roots") or []))
+                    if is_jail_st
+                    else (
+                        pol_snap.get("workspace_roots")
+                        or enriched.get("workspace_roots")
+                        or ([str(p) for p in self._guard.workspace_roots] if self._guard is not None else [])
+                    )
                 )
                 st_root_snap = pol_snap.get("state_root") or (
                     str(self._guard.effective_state_root()) if self._guard is not None else None
                 )
                 eff_pol_obj = self._policy or getattr(self._guard, "policy", None)
                 scan_flag_snap: Optional[bool] = (
-                    bool(pol_snap["scan_host_global_skills"])
-                    if "scan_host_global_skills" in pol_snap
-                    else (bool(getattr(eff_pol_obj, "scan_host_global_skills", False)) if eff_pol_obj is not None else None)
+                    False
+                    if is_jail_st
+                    else (
+                        bool(pol_snap["scan_host_global_skills"])
+                        if "scan_host_global_skills" in pol_snap
+                        else (bool(getattr(eff_pol_obj, "scan_host_global_skills", False)) if eff_pol_obj is not None else None)
+                    )
                 )
                 enriched.update(
                     _summarize_skills_for_status(

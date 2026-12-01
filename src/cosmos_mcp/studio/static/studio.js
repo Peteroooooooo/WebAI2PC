@@ -558,6 +558,9 @@
   function switchHostScene(scene) {
     var target = scene === "chatgpt" ? "chatgpt" : "gemini";
     activeHostScene = target;
+    if (state) {
+      state.activeHostTab = target;
+    }
     document.querySelectorAll("#host-scene-switcher .host-seg-btn").forEach(function (btn) {
       var active = btn.getAttribute("data-host-scene") === target;
       btn.classList.toggle("active", active);
@@ -7506,10 +7509,15 @@
     ++mindboardOverviewReqSeq;
     if (btnEl) btnEl.disabled = true;
     var leaf = extractPathLeafName(rootPath) || "workspace";
+    var hostKind =
+      (state && state.activeHostTab === "chatgpt") || activeHostScene === "chatgpt"
+        ? "chatgpt"
+        : "gemini";
     apiFetch("/api/studio/mindboard/session_lock", {
       method: "POST",
       body: {
         action: "mint_preset",
+        host: hostKind,
         locked_roots: [rootPath],
         default_cwd: rootPath,
         lock_mode: isReadonlyRoot ? "full_jail" : "write_fence",
@@ -7525,6 +7533,10 @@
         }
         if (d.wake_prompt) {
           copyText(d.wake_prompt, btnEl);
+        }
+        if (d.mindboard_policy) {
+          if (state) state.mindboard_policy = d.mindboard_policy;
+          renderMindboardPolicyUI(d.mindboard_policy);
         }
         if (d.overview) {
           ++mindboardOverviewReqSeq;
@@ -7573,6 +7585,10 @@
         if (!d || !d.ok) {
           showToast((d && d.error) || "保存会话锁定设置失败", true);
           return;
+        }
+        if (d.mindboard_policy) {
+          if (state) state.mindboard_policy = d.mindboard_policy;
+          renderMindboardPolicyUI(d.mindboard_policy);
         }
         if (d.overview) {
           ++mindboardOverviewReqSeq;

@@ -1116,6 +1116,8 @@ class CloudflaredTunnelSupervisor:
             }
             if self._popen_accepts_env():
                 popen_kw["env"] = child_env
+            if self._popen_factory is subprocess.Popen:
+                popen_kw["close_fds"] = True
             proc: Optional[Any] = None
             try:
                 proc = self._popen_factory(cmd, **popen_kw)
@@ -2193,16 +2195,18 @@ class SrvUsSshTunnelSupervisor:
             try:
                 cmd = self._select_runtime_command(attempt_idx)
                 attempt_idx += 1
-                proc = self._popen_factory(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=_popen_flags(),
-                )
+                ssh_popen_kw: Dict[str, Any] = {
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "stdin": subprocess.DEVNULL,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "creationflags": _popen_flags(),
+                }
+                if self._popen_factory is subprocess.Popen:
+                    ssh_popen_kw["close_fds"] = True
+                proc = self._popen_factory(cmd, **ssh_popen_kw)
                 ssh_pid = getattr(proc, "pid", None)
                 job_h = (
                     OwnedJobHandle(assign_win32_job_kill_on_close(int(ssh_pid), max_mem_mb=0))

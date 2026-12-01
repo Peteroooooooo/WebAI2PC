@@ -16,7 +16,7 @@ import platform
 import shutil
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from cosmos_mcp.core.guard import WorkspaceGuard, normalize_tier
+from cosmos_mcp.core.guard import WorkspaceGuard, get_active_session_confinement, normalize_tier
 from cosmos_mcp.core.multimodal import get_multimodal_capabilities
 from cosmos_mcp.core.proc import (
     DEFAULT_BG_MAX_TTL_SECONDS,
@@ -388,9 +388,25 @@ def get_status(
         except Exception:
             pol_extra = {}
 
-    ws_roots = [str(r) for r in g.workspace_roots]
-    default_ws = str(pol_extra.get("workspace") or (ws_roots[0] if ws_roots else Path.cwd().resolve()))
+    sess_conf = get_active_session_confinement()
+    sess_lock_mode = str((sess_conf or {}).get("lock_mode") or "unlocked").strip().lower()
+    sess_locked_roots = [str(r) for r in ((sess_conf or {}).get("locked_roots") or []) if str(r).strip()]
+    sess_anchor = (
+        g._resolve_session_default_anchor()
+        if callable(getattr(g, "_resolve_session_default_anchor", None))
+        else None
+    )
+    if sess_lock_mode == "full_jail" and sess_locked_roots:
+        ws_roots = list(sess_locked_roots)
+    else:
+        ws_roots = [str(r) for r in g.workspace_roots]
+    if sess_anchor is not None:
+        default_ws = str(sess_anchor)
+    else:
+        default_ws = str(pol_extra.get("workspace") or (ws_roots[0] if ws_roots else Path.cwd().resolve()))
     cur_tier = str(pol_extra.get("tier") or normalize_tier(g.tier))
+    if str((sess_conf or {}).get("max_tier") or "").strip().lower() == "readonly":
+        cur_tier = "L1"
     disk = get_workspace_disk_info(default_ws)
     eff_pol_obj = pol_extra if pol_extra else (getattr(pm, "policy", None) or getattr(g, "policy", None))
     raw_port = pol_extra.get("port") or (
@@ -466,6 +482,15 @@ def get_status(
         cur_user = ""
 
     active_jobs, recent_jobs = pm.summarize_jobs_for_status(tail_lines=15)
+    if sess_lock_mode == "full_jail" and sess_locked_roots:
+        active_jobs = [
+            jb for jb in active_jobs
+            if not jb.get("cwd") or g.check_path_access(str(jb["cwd"]), mode="read", tool_name="get_status") is None
+        ]
+        recent_jobs = [
+            jb for jb in recent_jobs
+            if not jb.get("cwd") or g.check_path_access(str(jb["cwd"]), mode="read", tool_name="get_status") is None
+        ]
 
     out: Dict[str, Any] = {
         "ok": True,

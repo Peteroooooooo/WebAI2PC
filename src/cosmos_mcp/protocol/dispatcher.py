@@ -1945,131 +1945,6 @@ class KernelDispatcher:
                     if any(str(k).lower() == cand_nid for k in self._remote_nodes):
                         eff_bound_nid = cand_nid
 
-        # Short-circuit multi-PC `target` routing BEFORE local WorkspaceGuard / hooks path pre-checks
-        route_mode, remote_node, fwd_fn = self._resolve_remote_route(
-            req_target,
-            norm_args,
-            session_hint=session_hint,
-            base_name=base_name,
-            bound_node_id=eff_bound_nid,
-        )
-        if route_mode == "offline":
-            clean_req_t = req_target if req_target.strip().lower() not in ("", "auto") else ""
-            offline_target = str((remote_node or {}).get("node_id") or eff_bound_nid or clean_req_t or "pc")
-            offline_payload: Dict[str, Any] = {
-                "ok": False,
-                "error_code": "ERR_NODE_OFFLINE",
-                "target": offline_target,
-                "message": f"目标节点 '{offline_target}' 当前离线或关机，主站服务仍在线运行。",
-            }
-            if notice is not None:
-                offline_payload = {"_policy_change_notice": notice, **offline_payload}
-            dur_ms = round((time.monotonic() - t0) * 1000, 2)
-            self._emit_audit(
-                AuditEvent(
-                    call_id=call_id,
-                    ts=time.time(),
-                    caller=caller,
-                    tool=name,
-                    resolved_tool=resolved_name,
-                    base_name=base_name,
-                    safety_band=spec.safety_band.value,
-                    tier=self.policy.tier_key,
-                    ok=False,
-                    duration_ms=dur_ms,
-                    error=offline_payload["message"],
-                    blocked_reason="node_offline",
-                )
-            )
-            return offline_payload, True
-
-        if route_mode == "remote" and remote_node is not None and fwd_fn is not None:
-            target_nid = str(remote_node.get("node_id") or req_target)
-            forward_args = dict(norm_args)
-            if ctx.session_id:
-                forward_args["session_id"] = ctx.session_id
-            if ctx.ctx_rev:
-                forward_args["ctx_rev"] = ctx.ctx_rev
-            self._inflight_count += 1
-            try:
-                rem_res = await self._invoke_remote_forwarder(
-                    fwd_fn, target_nid, base_name, resolved_name, forward_args, ctx
-                )
-            except (ConnectionError, TimeoutError, OSError):
-                rem_offline: Dict[str, Any] = {
-                    "ok": False,
-                    "error_code": "ERR_NODE_OFFLINE",
-                    "target": target_nid,
-                    "message": f"目标节点 '{target_nid}' 当前离线或关机，主站服务仍在线运行。",
-                }
-                if notice is not None:
-                    rem_offline = {"_policy_change_notice": notice, **rem_offline}
-                dur_ms = round((time.monotonic() - t0) * 1000, 2)
-                self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=caller,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=rem_offline["message"],
-                        blocked_reason="node_offline",
-                    )
-                )
-                return rem_offline, True
-            except BaseException as exc:
-                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                    raise
-                rem_res = {
-                    "ok": False,
-                    "tool": resolved_name,
-                    "target": target_nid,
-                    "error": redact_sensitive_output(f"{type(exc).__name__}: {exc}"),
-                }
-            finally:
-                self._inflight_count = max(0, self._inflight_count - 1)
-
-            with self._lock:
-                rem_hooks = list(self._hooks)
-            rem_dur_ms = round((time.monotonic() - t0) * 1000, 2)
-            for hk in rem_hooks:
-                rem_fn = getattr(hk, "after_remote_call", None)
-                if callable(rem_fn):
-                    try:
-                        rem_res = rem_fn(ctx, rem_res, rem_dur_ms)
-                    except Exception:
-                        pass
-
-            rem_res = self.rewrite_prefix_in_payload(rem_res)
-            if notice is not None and isinstance(rem_res, dict):
-                rem_res = _prepend_policy_notice_preserving_rules_top(rem_res, notice)
-            rem_is_err = bool(isinstance(rem_res, dict) and rem_res.get("ok") is False)
-            dur_ms = round((time.monotonic() - t0) * 1000, 2)
-            self._emit_audit(
-                AuditEvent(
-                    call_id=call_id,
-                    ts=time.time(),
-                    caller=caller,
-                    tool=name,
-                    resolved_tool=resolved_name,
-                    base_name=base_name,
-                    safety_band=spec.safety_band.value,
-                    tier=self.policy.tier_key,
-                    ok=not rem_is_err,
-                    duration_ms=dur_ms,
-                    error=redact_sensitive_output(str((rem_res or {}).get("error") or (rem_res or {}).get("message") or ""))[:400]
-                    if rem_is_err and isinstance(rem_res, dict)
-                    else "",
-                )
-            )
-            _LAST_ROUTED_NODE_ID.set(target_nid)
-            return rem_res, rem_is_err
-
         guard_obj = getattr(self.policy, "guard", None)
         st_root = getattr(self.policy, "state_root", None) or (
             guard_obj.effective_state_root() if guard_obj is not None else None
@@ -2080,6 +1955,26 @@ class KernelDispatcher:
         mb_iso = str(mb_pol.get("isolation") or "per_workspace").strip().lower()
         sid_pol = str(mb_pol.get("session_id_policy") or "auto").strip().lower()
         new_sess_perm = str(mb_pol.get("new_session_permission") or "inherit").strip().lower()
+
+        is_mixed_pre = spec.base_name in MIXED_TOOL_READONLY_ACTIONS and spec.base_name != "blackboard"
+        if is_mixed_pre:
+            is_ro_act_pre, eff_act_pre = is_mixed_tool_readonly_action(
+                spec.base_name, norm_args, action_param=spec.action_param
+            )
+            if spec.base_name == "bg_command" and eff_act_pre == "check_update":
+                is_ro_act_pre = True
+            is_mut_or_exec_s = not is_ro_act_pre
+        elif spec.base_name == "blackboard":
+            bb_act_pre = str(norm_args.get("action") or "").strip().lower()
+            is_mut_or_exec_s = bb_act_pre == "post" or (
+                bb_act_pre == "post_board" and not bool(mb_pol.get("readonly_allow_post", True))
+            )
+        else:
+            is_mut_or_exec_s = spec.safety_band in (
+                SafetyBand.WORKSPACE_WRITE,
+                SafetyBand.WORKSPACE_EXEC,
+                SafetyBand.HOST_ADMIN,
+            )
 
         cand_tok = (ctx.caller or ctx.session_id or "").strip()
         is_empty_tok = cand_tok == ""
@@ -2142,6 +2037,53 @@ class KernelDispatcher:
             sid_ok = str(active_profile.get("session_id") or cand_tok)
             echo_top_fields = {"session_id": sid_ok}
         elif mb_active and mb_mode != "off" and sid_pol == "required_fast":
+            if is_empty_tok and is_mut_or_exec_s:
+                minted_em = compat_mint_and_register_session(
+                    st_root,
+                    prefix="sid",
+                    issued_by="server_minted",
+                    new_session_permission=new_sess_perm,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                sid_em = str(minted_em["session_id"])
+                empty_mut_err: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_ID_REQUIRED",
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "tool": resolved_name,
+                    "assigned_session_id": sid_em,
+                    "suggested_session_id": sid_em,
+                    "error": (
+                        f"[SESSION_ID REQUIRED] (ERR_SESSION_ID_REQUIRED): Write/execution tool `{resolved_name}` "
+                        f"cannot run with an empty `caller` under `required_fast` session policy. "
+                        f"If this conversation already bound a preset session ID, pass that exact `caller`; "
+                        f"otherwise retry with `caller='{sid_em}'`."
+                    ),
+                }
+                empty_mut_err = self.rewrite_prefix_in_payload(empty_mut_err)
+                if notice is not None:
+                    empty_mut_err = {"_policy_change_notice": notice, **empty_mut_err}
+                dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                self._emit_audit(
+                    AuditEvent(
+                        call_id=call_id,
+                        ts=time.time(),
+                        caller=cand_tok,
+                        tool=name,
+                        resolved_tool=resolved_name,
+                        base_name=base_name,
+                        safety_band=spec.safety_band.value,
+                        tier=self.policy.tier_key,
+                        ok=False,
+                        duration_ms=dur_ms,
+                        error=str(empty_mut_err.get("error") or ""),
+                        blocked_reason="session_id_required",
+                        target_path=self._resolve_audit_target_path(base_name, norm_args, empty_mut_err),
+                    )
+                )
+                return empty_mut_err, True
             if is_empty_tok or is_new_tok:
                 active_profile = compat_mint_and_register_session(
                     st_root,
@@ -2221,6 +2163,20 @@ class KernelDispatcher:
                 if active_profile is not None:
                     sid_auto = str(active_profile.get("session_id") or cand_tok)
                     echo_top_fields = {"session_id": sid_auto}
+            if active_profile is None and mb_active and mb_mode != "off" and new_sess_perm == "readonly":
+                active_profile = compat_mint_and_register_session(
+                    st_root,
+                    prefix="sid",
+                    issued_by="server_minted",
+                    new_session_permission=new_sess_perm,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                sid_ro_auto = str(active_profile["session_id"])
+                echo_top_fields = {
+                    "assigned_session_id": sid_ro_auto,
+                    "session_id": sid_ro_auto,
+                }
 
         if active_profile is not None:
             eff_bound_sid = str(active_profile.get("session_id") or cand_tok)
@@ -2229,26 +2185,6 @@ class KernelDispatcher:
             ctx.session_id = eff_bound_sid
             norm_args["caller"] = eff_bound_sid
             explicit_session_id = eff_bound_sid
-
-            is_mixed_s = spec.base_name in MIXED_TOOL_READONLY_ACTIONS and spec.base_name != "blackboard"
-            if is_mixed_s:
-                is_ro_act_s, eff_act_s = is_mixed_tool_readonly_action(
-                    spec.base_name, norm_args, action_param=spec.action_param
-                )
-                if spec.base_name == "bg_command" and eff_act_s == "check_update":
-                    is_ro_act_s = True
-                is_mut_or_exec_s = not is_ro_act_s
-            elif spec.base_name == "blackboard":
-                bb_act_s = str(norm_args.get("action") or "").strip().lower()
-                is_mut_or_exec_s = bb_act_s == "post" or (
-                    bb_act_s == "post_board" and not bool(mb_pol.get("readonly_allow_post", True))
-                )
-            else:
-                is_mut_or_exec_s = spec.safety_band in (
-                    SafetyBand.WORKSPACE_WRITE,
-                    SafetyBand.WORKSPACE_EXEC,
-                    SafetyBand.HOST_ADMIN,
-                )
 
             if str(active_profile.get("max_tier") or "inherit").strip().lower() == "readonly" and is_mut_or_exec_s:
                 ro_sess_err: Dict[str, Any] = {
@@ -2347,8 +2283,279 @@ class KernelDispatcher:
                 )
                 return sh_sess_err, True
 
+            prof_lock_mode = str(active_profile.get("lock_mode") or "unlocked").strip().lower()
+            if (
+                prof_lock_mode == "full_jail"
+                and not bool(active_profile.get("allow_native_shell", True))
+                and base_name in ("cua_window", "browser_use")
+            ):
+                gui_sess_err: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_DIRECTORY_LOCKED",
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "tool": resolved_name,
+                    "session_id": eff_bound_sid,
+                    "error": (
+                        f"[SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): Extension pack `{resolved_name}` "
+                        f"is forbidden when session `{eff_bound_sid}` is confined in `full_jail` with "
+                        f"`allow_native_shell=False` to prevent escaping the directory sandbox."
+                    ),
+                }
+                gui_sess_err = self.rewrite_prefix_in_payload(gui_sess_err)
+                if notice is not None:
+                    gui_sess_err = {"_policy_change_notice": notice, **gui_sess_err}
+                gui_sess_err = prepend_top_session_fields(gui_sess_err, echo_top_fields)
+                t_path_gui = self._resolve_audit_target_path(base_name, norm_args, gui_sess_err)
+                compat_record_session_tool_activity(
+                    st_root,
+                    eff_bound_sid,
+                    tool_name=resolved_name,
+                    target_path=t_path_gui,
+                    auto_anchor_cwd=False,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+                dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                self._emit_audit(
+                    AuditEvent(
+                        call_id=call_id,
+                        ts=time.time(),
+                        caller=eff_bound_sid,
+                        tool=name,
+                        resolved_tool=resolved_name,
+                        base_name=base_name,
+                        safety_band=spec.safety_band.value,
+                        tier=self.policy.tier_key,
+                        ok=False,
+                        duration_ms=dur_ms,
+                        error=str(gui_sess_err.get("error") or ""),
+                        blocked_reason="session_directory_locked",
+                        target_path=t_path_gui,
+                    )
+                )
+                return gui_sess_err, True
+
             norm_args = apply_fallback_session_cwd_anchor(base_name, norm_args, active_profile)
             ctx.arguments = norm_args
+
+        # Multi-PC `target` routing AFTER session handshake & session permission gates
+        route_mode, remote_node, fwd_fn = self._resolve_remote_route(
+            req_target,
+            norm_args,
+            session_hint=session_hint,
+            base_name=base_name,
+            bound_node_id=eff_bound_nid,
+        )
+        if route_mode == "offline":
+            clean_req_t = req_target if req_target.strip().lower() not in ("", "auto") else ""
+            offline_target = str((remote_node or {}).get("node_id") or eff_bound_nid or clean_req_t or "pc")
+            offline_payload: Dict[str, Any] = {
+                "ok": False,
+                "error_code": "ERR_NODE_OFFLINE",
+                "target": offline_target,
+                "message": f"目标节点 '{offline_target}' 当前离线或关机，主站服务仍在线运行。",
+            }
+            if notice is not None:
+                offline_payload = {"_policy_change_notice": notice, **offline_payload}
+            if echo_top_fields:
+                offline_payload = prepend_top_session_fields(offline_payload, echo_top_fields)
+            dur_ms = round((time.monotonic() - t0) * 1000, 2)
+            self._emit_audit(
+                AuditEvent(
+                    call_id=call_id,
+                    ts=time.time(),
+                    caller=caller,
+                    tool=name,
+                    resolved_tool=resolved_name,
+                    base_name=base_name,
+                    safety_band=spec.safety_band.value,
+                    tier=self.policy.tier_key,
+                    ok=False,
+                    duration_ms=dur_ms,
+                    error=offline_payload["message"],
+                    blocked_reason="node_offline",
+                )
+            )
+            return offline_payload, True
+
+        if route_mode == "remote" and remote_node is not None and fwd_fn is not None:
+            target_nid = str(remote_node.get("node_id") or req_target)
+            forward_args = dict(norm_args)
+            if active_profile is not None:
+                rem_lm = str(active_profile.get("lock_mode") or "unlocked").strip().lower()
+                rem_roots = [str(r) for r in (active_profile.get("locked_roots") or []) if str(r).strip()]
+                rem_anchor = str(active_profile.get("default_cwd") or (rem_roots[0] if rem_roots else "") or "").strip()
+                if rem_lm in ("write_fence", "full_jail") and rem_roots and (rem_lm == "full_jail" or is_mut_or_exec_s):
+                    def _is_under_rem_roots(cand_raw: str) -> bool:
+                        c_exp = expand_env_and_tilde(cand_raw.strip())
+                        c_p = Path(c_exp)
+                        if not c_p.is_absolute() and rem_anchor:
+                            c_p = Path(rem_anchor) / c_p
+                        c_norm = os.path.normcase(os.path.abspath(str(c_p))).rstrip("\\/")
+                        for rr in rem_roots:
+                            r_norm = os.path.normcase(os.path.abspath(rr)).rstrip("\\/")
+                            if c_norm == r_norm or c_norm.startswith(r_norm + os.sep):
+                                return True
+                        return False
+
+                    if rem_anchor:
+                        for ak in ("cwd", "project_path"):
+                            if ak in forward_args and str(forward_args.get(ak) or "").strip() in ("", "."):
+                                forward_args[ak] = rem_anchor
+                        if "path" in forward_args and str(forward_args.get("path") or "").strip() in ("", ".") and base_name in ("find_files", "list_dir", "search_code", "code_intel", "repo_map"):
+                            forward_args["path"] = rem_anchor
+
+                    violated_rem_path = ""
+                    for pk_rem in ("path", "destination", "cwd", "project_path", "save_path"):
+                        pv = str(forward_args.get(pk_rem) or "").strip()
+                        if pv and not _is_under_rem_roots(pv):
+                            violated_rem_path = pv
+                            break
+                    if not violated_rem_path and isinstance(forward_args.get("edits"), list):
+                        for ed_item in forward_args["edits"]:
+                            if isinstance(ed_item, dict) and ed_item.get("path"):
+                                epv = str(ed_item["path"]).strip()
+                                if epv and not _is_under_rem_roots(epv):
+                                    violated_rem_path = epv
+                                    break
+                    if violated_rem_path:
+                        rem_lock_err: Dict[str, Any] = {
+                            "ok": False,
+                            "error_code": "ERR_SESSION_DIRECTORY_LOCKED",
+                            "blocked_by_guardrail": True,
+                            "blocked_by_session_lock": True,
+                            "tool": resolved_name,
+                            "target": target_nid,
+                            "session_id": caller,
+                            "path": violated_rem_path,
+                            "error": (
+                                f"[SESSION DIRECTORY LOCK] (ERR_SESSION_DIRECTORY_LOCKED): Session `{caller}` "
+                                f"is confined ({rem_lm}) to {rem_roots}; remote access to `{violated_rem_path}` is denied."
+                            ),
+                        }
+                        rem_lock_err = self.rewrite_prefix_in_payload(rem_lock_err)
+                        if notice is not None:
+                            rem_lock_err = {"_policy_change_notice": notice, **rem_lock_err}
+                        if echo_top_fields:
+                            rem_lock_err = prepend_top_session_fields(rem_lock_err, echo_top_fields)
+                        dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                        self._emit_audit(
+                            AuditEvent(
+                                call_id=call_id,
+                                ts=time.time(),
+                                caller=caller,
+                                tool=name,
+                                resolved_tool=resolved_name,
+                                base_name=base_name,
+                                safety_band=spec.safety_band.value,
+                                tier=self.policy.tier_key,
+                                ok=False,
+                                duration_ms=dur_ms,
+                                error=rem_lock_err["error"],
+                                blocked_reason="session_directory_locked",
+                                target_path=violated_rem_path,
+                            )
+                        )
+                        return rem_lock_err, True
+
+            if ctx.session_id:
+                forward_args["session_id"] = ctx.session_id
+            if ctx.ctx_rev:
+                forward_args["ctx_rev"] = ctx.ctx_rev
+            self._inflight_count += 1
+            try:
+                rem_res = await self._invoke_remote_forwarder(
+                    fwd_fn, target_nid, base_name, resolved_name, forward_args, ctx
+                )
+            except (ConnectionError, TimeoutError, OSError):
+                rem_offline: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_NODE_OFFLINE",
+                    "target": target_nid,
+                    "message": f"目标节点 '{target_nid}' 当前离线或关机，主站服务仍在线运行。",
+                }
+                if notice is not None:
+                    rem_offline = {"_policy_change_notice": notice, **rem_offline}
+                if echo_top_fields:
+                    rem_offline = prepend_top_session_fields(rem_offline, echo_top_fields)
+                dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                self._emit_audit(
+                    AuditEvent(
+                        call_id=call_id,
+                        ts=time.time(),
+                        caller=caller,
+                        tool=name,
+                        resolved_tool=resolved_name,
+                        base_name=base_name,
+                        safety_band=spec.safety_band.value,
+                        tier=self.policy.tier_key,
+                        ok=False,
+                        duration_ms=dur_ms,
+                        error=rem_offline["message"],
+                        blocked_reason="node_offline",
+                    )
+                )
+                return rem_offline, True
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise
+                rem_res = {
+                    "ok": False,
+                    "tool": resolved_name,
+                    "target": target_nid,
+                    "error": redact_sensitive_output(f"{type(exc).__name__}: {exc}"),
+                }
+            finally:
+                self._inflight_count = max(0, self._inflight_count - 1)
+
+            with self._lock:
+                rem_hooks = list(self._hooks)
+            rem_dur_ms = round((time.monotonic() - t0) * 1000, 2)
+            for hk in rem_hooks:
+                rem_fn = getattr(hk, "after_remote_call", None)
+                if callable(rem_fn):
+                    try:
+                        rem_res = rem_fn(ctx, rem_res, rem_dur_ms)
+                    except Exception:
+                        pass
+
+            rem_res = self.rewrite_prefix_in_payload(rem_res)
+            if notice is not None and isinstance(rem_res, dict):
+                rem_res = _prepend_policy_notice_preserving_rules_top(rem_res, notice)
+            if echo_top_fields:
+                rem_res = prepend_top_session_fields(rem_res, echo_top_fields)
+            rem_is_err = bool(isinstance(rem_res, dict) and rem_res.get("ok") is False)
+            if active_profile is not None:
+                compat_record_session_tool_activity(
+                    st_root,
+                    caller,
+                    tool_name=resolved_name,
+                    target_path=self._resolve_audit_target_path(base_name, forward_args, rem_res if isinstance(rem_res, dict) else None),
+                    auto_anchor_cwd=False,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+            dur_ms = round((time.monotonic() - t0) * 1000, 2)
+            self._emit_audit(
+                AuditEvent(
+                    call_id=call_id,
+                    ts=time.time(),
+                    caller=caller,
+                    tool=name,
+                    resolved_tool=resolved_name,
+                    base_name=base_name,
+                    safety_band=spec.safety_band.value,
+                    tier=self.policy.tier_key,
+                    ok=not rem_is_err,
+                    duration_ms=dur_ms,
+                    error=redact_sensitive_output(str((rem_res or {}).get("error") or (rem_res or {}).get("message") or ""))[:400]
+                    if rem_is_err and isinstance(rem_res, dict)
+                    else "",
+                )
+            )
+            _LAST_ROUTED_NODE_ID.set(target_nid)
+            return rem_res, rem_is_err
 
         with self._lock:
             hooks = list(self._hooks)

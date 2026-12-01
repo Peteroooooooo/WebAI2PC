@@ -656,6 +656,7 @@ def _open_local_studio_url(url: str) -> None:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    close_fds=True,
                     creationflags=CREATE_NO_WINDOW,
                 )
                 return
