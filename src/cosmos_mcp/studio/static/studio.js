@@ -360,11 +360,24 @@
     );
   }
 
+  function syncStudioI18nNow() {
+    if (
+      typeof window !== "undefined" &&
+      window.WebAI2PCI18n &&
+      typeof window.WebAI2PCI18n.getLang === "function" &&
+      window.WebAI2PCI18n.getLang() === "en" &&
+      typeof window.WebAI2PCI18n.apply === "function"
+    ) {
+      window.WebAI2PCI18n.apply("en");
+    }
+  }
+
   function showToast(msg, isErr) {
     var box = $("toast-banner");
     if (!box || !msg) return;
     box.textContent = msg;
     box.className = "toast-banner visible " + (isErr ? "err" : "ok");
+    syncStudioI18nNow();
     clearTimeout(box._hideTimer);
     box._hideTimer = setTimeout(function () {
       box.className = "toast-banner";
@@ -3299,6 +3312,7 @@
       li.appendChild(right);
       ul.appendChild(li);
     });
+    syncStudioI18nNow();
   }
 
   function refreshLocalSkillsList() {
@@ -3494,110 +3508,138 @@
       if (scrollOnSelect && $("skill-detail-panel") && $("skill-detail-panel").scrollIntoView) {
         $("skill-detail-panel").scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
+      syncStudioI18nNow();
       return d;
     });
+  }
+
+  function revealSkillErrorBanner(bannerEl, errMsg) {
+    var msg = String(errMsg || "安全体检失败").trim();
+    if (bannerEl) {
+      bannerEl.textContent = msg;
+      bannerEl.style.display = "block";
+    }
+    showToast(msg, true);
+    syncStudioI18nNow();
+    if (bannerEl && bannerEl.scrollIntoView) {
+      bannerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }
 
   function runSkillVetPreview(sourceVal, scopeVal) {
     var cleanSrc = String(sourceVal || "").trim();
     if (!cleanSrc) return showToast("请输入要体检的技能仓库地址或本地路径", true);
     if ($("skill-vet-source-input")) $("skill-vet-source-input").value = cleanSrc;
-    if ($("skill-install-error-banner")) {
-      $("skill-install-error-banner").style.display = "none";
-      $("skill-install-error-banner").textContent = "";
+    var errBanner = $("skill-install-error-banner");
+    if (errBanner) {
+      errBanner.style.display = "none";
+      errBanner.textContent = "";
+    }
+    if (/^mcp:/i.test(cleanSrc)) {
+      revealSkillErrorBanner(
+        errBanner,
+        "MCP 服务条目属于外部连接器配置参考，不支持作为 SKILL.md 技能包安装；请在上方条目点击「查看配置」复制连接参数。"
+      );
+      return Promise.resolve({ ok: false });
     }
 
     return apiFetch("/api/studio/skills/vet", {
       method: "POST",
       body: { source: cleanSrc, scope: scopeVal || "managed" },
-    }).then(function (d) {
-      var reportBox = $("skill-vet-report-box");
-      var verdictBanner = $("skill-vet-verdict-banner");
-      var findingsWrap = $("skill-vet-findings-wrap");
-      var tbody = $("skill-vet-findings-tbody");
-      var tabsBar = $("skill-vet-file-tabs");
-      var previewPre = $("skill-vet-code-preview");
-      var commitBtn = $("skill-commit-install-btn");
-      var vetBtn = $("skill-vet-btn");
-      var warnWrap = $("skill-confirm-warn-wrap");
+    })
+      .then(function (d) {
+        var reportBox = $("skill-vet-report-box");
+        var verdictBanner = $("skill-vet-verdict-banner");
+        var findingsWrap = $("skill-vet-findings-wrap");
+        var tbody = $("skill-vet-findings-tbody");
+        var tabsBar = $("skill-vet-file-tabs");
+        var previewPre = $("skill-vet-code-preview");
+        var commitBtn = $("skill-commit-install-btn");
+        var vetBtn = $("skill-vet-btn");
+        var warnWrap = $("skill-confirm-warn-wrap");
 
-      if (!d.ok && !d.verdict) {
-        if ($("skill-install-error-banner")) {
-          $("skill-install-error-banner").textContent = d.error || "安全体检失败";
-          $("skill-install-error-banner").style.display = "block";
+        if (!d.ok && !d.verdict) {
+          revealSkillErrorBanner(errBanner, d.error || "安全体检失败");
+          return d;
+        }
+
+        reportBox.style.display = "block";
+        currentPreviewToken = d.preview_token || "";
+        currentPreviewFilesMap = d.file_previews || {};
+        if (!currentPreviewFilesMap["SKILL.md"] && d.skill_md_preview) {
+          currentPreviewFilesMap["SKILL.md"] = d.skill_md_preview;
+        }
+
+        var verdict = String(d.verdict || (d.audit && d.audit.verdict) || "INFO").toUpperCase();
+        var findings = (d.audit && d.audit.findings) || d.findings || [];
+        verdictBanner.className =
+          "callout " +
+          (verdict === "BLOCK" ? "callout-danger" : verdict === "WARN" ? "callout-warn" : "callout-ok");
+        verdictBanner.textContent =
+          "三级 AST 安全体检结论：" +
+          verdict +
+          " · 技能名称：" +
+          (d.skill_name || "-") +
+          " · 文件数：" +
+          (d.file_count || (d.files || []).length || 1) +
+          (verdict === "BLOCK"
+            ? " （命中高危供应链阻断规则，已禁止落盘安装）"
+            : verdict === "WARN"
+            ? " （检测到需人工确认的脚本或网络行为，请核对下方文件后打开确认开关）"
+            : " （未发现高危特征，可直接安装）");
+
+        if (findings.length) {
+          findingsWrap.style.display = "block";
+          renderAuditFindingsRows(tbody, findings, function (fRel) {
+            if (currentPreviewFilesMap[fRel] !== undefined) {
+              previewPre.textContent = currentPreviewFilesMap[fRel];
+            }
+          });
+        } else {
+          findingsWrap.style.display = "none";
+          tbody.innerHTML = "";
+        }
+
+        tabsBar.innerHTML = "";
+        var fKeys = Object.keys(currentPreviewFilesMap);
+        fKeys.forEach(function (fk, idx) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "file-pill" + (idx === 0 ? " active" : "");
+          b.textContent = fk;
+          b.addEventListener("click", function () {
+            tabsBar.querySelectorAll(".file-pill").forEach(function (x) {
+              x.classList.remove("active");
+            });
+            b.classList.add("active");
+            previewPre.textContent = currentPreviewFilesMap[fk] || "";
+          });
+          tabsBar.appendChild(b);
+        });
+        previewPre.textContent =
+          fKeys.length > 0 ? currentPreviewFilesMap[fKeys[0]] : d.skill_md_preview || "(无可预览文本)";
+
+        $("skill-confirm-warn-chk").checked = false;
+        warnWrap.style.display = verdict === "WARN" ? "inline-flex" : "none";
+        var canInstall = verdict !== "BLOCK" && Boolean(currentPreviewToken);
+        commitBtn.disabled = !canInstall;
+        commitBtn.className = canInstall ? "btn btn-primary" : "btn";
+        if (vetBtn) {
+          vetBtn.className = "btn btn-tonal";
+        }
+        syncStudioI18nNow();
+        if (reportBox && reportBox.scrollIntoView) {
+          reportBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
         }
         return d;
-      }
-
-      reportBox.style.display = "block";
-      currentPreviewToken = d.preview_token || "";
-      currentPreviewFilesMap = d.file_previews || {};
-      if (!currentPreviewFilesMap["SKILL.md"] && d.skill_md_preview) {
-        currentPreviewFilesMap["SKILL.md"] = d.skill_md_preview;
-      }
-
-      var verdict = String(d.verdict || (d.audit && d.audit.verdict) || "INFO").toUpperCase();
-      var findings = (d.audit && d.audit.findings) || d.findings || [];
-      verdictBanner.className =
-        "callout " +
-        (verdict === "BLOCK" ? "callout-danger" : verdict === "WARN" ? "callout-warn" : "callout-ok");
-      verdictBanner.textContent =
-        "三级 AST 安全体检结论：" +
-        verdict +
-        " · 技能名称：" +
-        (d.skill_name || "-") +
-        " · 文件数：" +
-        (d.file_count || (d.files || []).length || 1) +
-        (verdict === "BLOCK"
-          ? " （命中高危供应链阻断规则，已禁止落盘安装）"
-          : verdict === "WARN"
-          ? " （检测到需人工确认的脚本或网络行为，请核对下方文件后打开确认开关）"
-          : " （未发现高危特征，可直接安装）");
-
-      if (findings.length) {
-        findingsWrap.style.display = "block";
-        renderAuditFindingsRows(tbody, findings, function (fRel) {
-          if (currentPreviewFilesMap[fRel] !== undefined) {
-            previewPre.textContent = currentPreviewFilesMap[fRel];
-          }
-        });
-      } else {
-        findingsWrap.style.display = "none";
-        tbody.innerHTML = "";
-      }
-
-      tabsBar.innerHTML = "";
-      var fKeys = Object.keys(currentPreviewFilesMap);
-      fKeys.forEach(function (fk, idx) {
-        var b = document.createElement("button");
-        b.type = "button";
-        b.className = "file-pill" + (idx === 0 ? " active" : "");
-        b.textContent = fk;
-        b.addEventListener("click", function () {
-          tabsBar.querySelectorAll(".file-pill").forEach(function (x) {
-            x.classList.remove("active");
-          });
-          b.classList.add("active");
-          previewPre.textContent = currentPreviewFilesMap[fk] || "";
-        });
-        tabsBar.appendChild(b);
+      })
+      .catch(function (err) {
+        revealSkillErrorBanner(
+          errBanner,
+          "安全体检请求异常：" + (err && err.message ? err.message : err)
+        );
+        return { ok: false };
       });
-      previewPre.textContent =
-        fKeys.length > 0 ? currentPreviewFilesMap[fKeys[0]] : d.skill_md_preview || "(无可预览文本)";
-
-      $("skill-confirm-warn-chk").checked = false;
-      warnWrap.style.display = verdict === "WARN" ? "inline-flex" : "none";
-      var canInstall = verdict !== "BLOCK" && Boolean(currentPreviewToken);
-      commitBtn.disabled = !canInstall;
-      commitBtn.className = canInstall ? "btn btn-primary" : "btn";
-      if (vetBtn) {
-        vetBtn.className = "btn btn-tonal";
-      }
-      if (reportBox && reportBox.scrollIntoView) {
-        reportBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
-      return d;
-    });
   }
 
   function resetSkillInstallControls() {
@@ -3625,6 +3667,7 @@
         emp.className = "empty-hint";
         emp.textContent = "安全回收箱当前为空。";
         ul.appendChild(emp);
+        syncStudioI18nNow();
         return d;
       }
       items.forEach(function (it) {
@@ -3664,6 +3707,7 @@
         li.appendChild(btn);
         ul.appendChild(li);
       });
+      syncStudioI18nNow();
       return d;
     });
   }
@@ -3819,6 +3863,94 @@
     bar.style.display = "flex";
   }
 
+  var MARKET_STARTER_TOPICS = ["pdf", "docx", "xlsx", "web-design", "testing"];
+
+  function buildMcpCandidateConfigText(c) {
+    var extra = (c && c.extra) || {};
+    var srvId = String((c && c.id) || (c && c.name) || "mcp-server").trim();
+    var shortKey = srvId.indexOf("/") >= 0 ? srvId.split("/").pop() : srvId;
+    var remotes = Array.isArray(extra.remotes) ? extra.remotes : [];
+    var packages = Array.isArray(extra.packages) ? extra.packages : [];
+    var repoObj = extra.repository && typeof extra.repository === "object" ? extra.repository : {};
+    var repoUrl = String(repoObj.url || (c && c.source_url) || "").trim();
+
+    var mcpEntry = {};
+    if (remotes.length && remotes[0] && remotes[0].url) {
+      mcpEntry.type = remotes[0].type || "streamable-http";
+      mcpEntry.url = remotes[0].url;
+    } else if (packages.length && packages[0]) {
+      var pkg = packages[0];
+      var regType = String(pkg.registryType || pkg.registry_type || "").toLowerCase();
+      var ident = String(pkg.identifier || pkg.name || srvId);
+      if (regType === "npm") {
+        mcpEntry.command = "npx";
+        mcpEntry.args = ["-y", ident];
+      } else if (regType === "pypi") {
+        mcpEntry.command = "uvx";
+        mcpEntry.args = [ident];
+      } else if (regType === "oci") {
+        mcpEntry.command = "docker";
+        mcpEntry.args = ["run", "-i", "--rm", ident];
+      } else {
+        mcpEntry.package = ident;
+      }
+    } else {
+      mcpEntry.registry_ref = (c && c.install_ref) || srvId;
+      if (repoUrl) mcpEntry.homepage = repoUrl;
+    }
+
+    var cfgObj = { mcpServers: {} };
+    cfgObj.mcpServers[shortKey || "server"] = mcpEntry;
+    var lines = [JSON.stringify(cfgObj, null, 2)];
+    if (repoUrl) {
+      lines.push("# Homepage / Repo: " + repoUrl);
+    }
+    return lines.join("\n");
+  }
+
+  function renderMarketStarterPills(forceRender) {
+    var ul = $("skill-market-results");
+    if (!ul) return;
+    if (!forceRender && ul.children.length > 0) return;
+    ul.innerHTML = "";
+    var li = document.createElement("li");
+    li.className = "market-starter-bar";
+
+    var row = document.createElement("div");
+    row.className = "market-starter-pills-row";
+    var lbl = document.createElement("span");
+    lbl.className = "market-starter-label";
+    lbl.textContent = "热门搜索推荐：";
+    row.appendChild(lbl);
+
+    MARKET_STARTER_TOPICS.forEach(function (kw) {
+      var pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "file-pill market-starter-pill";
+      pill.setAttribute("data-market-starter", kw);
+      pill.textContent = kw;
+      pill.addEventListener("click", function () {
+        if ($("skill-market-query-input")) {
+          $("skill-market-query-input").value = kw;
+        }
+        if ($("skill-market-search-btn")) {
+          $("skill-market-search-btn").click();
+        }
+      });
+      row.appendChild(pill);
+    });
+
+    var sub = document.createElement("div");
+    sub.className = "item-meta";
+    sub.style.marginTop = "6px";
+    sub.textContent = "点选上方推荐词或输入关键词，一键检索 skills.sh、ClawHub、GitHub 与 MCP Registry。";
+
+    li.appendChild(row);
+    li.appendChild(sub);
+    ul.appendChild(li);
+    syncStudioI18nNow();
+  }
+
   function switchSkillSubtab(subName) {
     document.querySelectorAll(".skills-subtab-btn").forEach(function (b) {
       var isAct = b.getAttribute("data-skill-subtab") === subName;
@@ -3830,7 +3962,10 @@
     });
     if (subName === "trash") {
       loadSkillTrashList();
+    } else if (subName === "market") {
+      renderMarketStarterPills(false);
     }
+    syncStudioI18nNow();
   }
 
   function _extractWorkersDevBase(urlStr) {
@@ -5960,6 +6095,7 @@
       loadSkillTrashList();
     });
 
+    renderMarketStarterPills(false);
     $("skill-market-search-btn").addEventListener("click", function () {
       var q = $("skill-market-query-input").value.trim();
       if (!q) return showToast("请输入要搜索的在线技能关键词", true);
@@ -5970,6 +6106,7 @@
       var mBtn = $("skill-market-search-btn");
       mBtn.disabled = true;
       mBtn.textContent = "正在检索…";
+      syncStudioI18nNow();
       var url =
         "/api/studio/skills/market?q=" +
         encodeURIComponent(q) +
@@ -5977,6 +6114,7 @@
       apiFetch(url).then(function (d) {
         mBtn.disabled = false;
         mBtn.textContent = "搜索在线市场";
+        syncStudioI18nNow();
         if (!d.ok) return showToast(d.error || "在线市场搜索失败", true);
         var ul = $("skill-market-results");
         ul.innerHTML = "";
@@ -5986,32 +6124,114 @@
           emp.className = "empty-hint";
           emp.textContent = "未搜索到匹配的公开技能。";
           ul.appendChild(emp);
+          syncStudioI18nNow();
           return;
         }
         cands.forEach(function (c) {
+          var isMcpServer =
+            c.kind === "mcp_server" ||
+            c.source === "mcp_registry" ||
+            String(c.install_ref || "").indexOf("mcp:") === 0;
           var li = document.createElement("li");
-          li.className = "item-row";
+          li.className = "item-row" + (isMcpServer ? " mcp-market-row" : "");
           var left = document.createElement("div");
           left.className = "session-item-info";
+
+          var headWrap = document.createElement("div");
+          headWrap.style.display = "flex";
+          headWrap.style.flexWrap = "wrap";
+          headWrap.style.alignItems = "center";
+          headWrap.style.gap = "6px";
+
           var nm = document.createElement("strong");
-          nm.textContent = (c.name || c.id) + " [" + (c.source || "market") + "]";
+          var cleanTitle = String(c.name || c.id || "").replace(/\ufffd+/g, "").trim();
+          nm.textContent = cleanTitle + " [" + (c.source || "market") + "]";
+          headWrap.appendChild(nm);
+
+          if (isMcpServer) {
+            var mcpBadge = document.createElement("span");
+            mcpBadge.className = "tag tag-info";
+            mcpBadge.textContent = "MCP 服务参考";
+            headWrap.appendChild(mcpBadge);
+          }
+
           var meta = document.createElement("div");
           meta.className = "item-meta";
-          meta.textContent = (c.summary || "") + " · 引用：" + (c.install_ref || c.source_url || c.id);
-          left.appendChild(nm);
+          var cleanSum = String(c.summary || "").replace(/\ufffd+/g, "").trim();
+          var refTxt = String(c.install_ref || c.source_url || c.id || "").trim();
+          meta.textContent = cleanSum ? cleanSum + " · 引用：" + refTxt : "引用：" + refTxt;
+          left.appendChild(headWrap);
           left.appendChild(meta);
 
-          var btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn btn-tonal btn-sm";
-          btn.textContent = "AST 体检并预览";
-          btn.addEventListener("click", function () {
-            runSkillVetPreview(c.install_ref || c.source_ref || c.source_url || c.id, $("skill-install-scope-select").value);
-          });
-          li.appendChild(left);
-          li.appendChild(btn);
+          var right = document.createElement("div");
+          right.className = "ws-actions";
+
+          if (isMcpServer) {
+            var cfgText = buildMcpCandidateConfigText(c);
+            var drawer = document.createElement("div");
+            drawer.className = "mcp-config-drawer";
+            drawer.style.display = "none";
+            var preEl = document.createElement("pre");
+            preEl.className = "log-viewer mcp-config-pre";
+            preEl.textContent = cfgText;
+            drawer.appendChild(preEl);
+
+            var viewCfgBtn = document.createElement("button");
+            viewCfgBtn.type = "button";
+            viewCfgBtn.className = "btn btn-tonal btn-sm mcp-view-cfg-btn";
+            viewCfgBtn.textContent = "查看配置";
+            viewCfgBtn.addEventListener("click", function () {
+              var isOpen = drawer.style.display !== "none";
+              drawer.style.display = isOpen ? "none" : "block";
+              viewCfgBtn.textContent = isOpen ? "查看配置" : "收起配置";
+              syncStudioI18nNow();
+            });
+            right.appendChild(viewCfgBtn);
+
+            var copyCfgBtn = document.createElement("button");
+            copyCfgBtn.type = "button";
+            copyCfgBtn.className = "btn btn-sm mcp-copy-cfg-btn";
+            copyCfgBtn.textContent = "复制连接信息";
+            copyCfgBtn.addEventListener("click", function () {
+              copyText(cfgText, copyCfgBtn);
+              showToast("已复制 MCP 服务连接信息", false);
+            });
+            right.appendChild(copyCfgBtn);
+
+            var repoHref = String(
+              (c.extra && c.extra.repository && c.extra.repository.url) || c.source_url || ""
+            ).trim();
+            if (isSafeHttpsUrl(repoHref)) {
+              var extLink = document.createElement("a");
+              extLink.className = "btn btn-sm";
+              extLink.href = repoHref;
+              extLink.target = "_blank";
+              extLink.rel = "noopener noreferrer";
+              extLink.textContent = "项目主页";
+              right.appendChild(extLink);
+            }
+
+            li.appendChild(left);
+            li.appendChild(right);
+            li.appendChild(drawer);
+          } else {
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-tonal btn-sm";
+            btn.textContent = "AST 体检并预览";
+            btn.addEventListener("click", function () {
+              runSkillVetPreview(
+                c.install_ref || c.source_ref || c.source_url || c.id,
+                $("skill-install-scope-select").value
+              );
+            });
+            right.appendChild(btn);
+            li.appendChild(left);
+            li.appendChild(right);
+          }
           ul.appendChild(li);
         });
+        syncStudioI18nNow();
       });
     });
 
@@ -6035,11 +6255,7 @@
       apiFetch("/api/studio/skills/install", { method: "POST", body: body }).then(function (d) {
         if (!d.ok || !d.installed) {
           var errMsg = d.error || d.message || "安装未完成（请核对风险确认项或同名冲突）";
-          if (errBanner) {
-            errBanner.textContent = errMsg;
-            errBanner.style.display = "block";
-          }
-          showToast(errMsg, true);
+          revealSkillErrorBanner(errBanner, errMsg);
           return;
         }
         resetSkillInstallControls();
@@ -6056,12 +6272,22 @@
 
     $("skill-create-template-btn").addEventListener("click", function () {
       var nm = $("skill-create-name-input").value.trim() || "my-custom-skill";
-      $("skill-create-content-input").value =
-        "---\nname: " +
-        nm +
-        "\ndescription: 说明该技能的触发时机与核心执行准则\n---\n\n# " +
-        nm +
-        "\n\n1. 先读取相关上下文文件，确认边界后再执行修改。\n2. 输出简洁清晰的验证结果。\n";
+      var isEnNow =
+        typeof window !== "undefined" &&
+        window.WebAI2PCI18n &&
+        typeof window.WebAI2PCI18n.getLang === "function" &&
+        window.WebAI2PCI18n.getLang() === "en";
+      $("skill-create-content-input").value = isEnNow
+        ? "---\nname: " +
+          nm +
+          "\ndescription: Describe when this skill triggers and its core execution rules\n---\n\n# " +
+          nm +
+          "\n\n1. Inspect relevant context files and confirm boundaries before making edits.\n2. Report clear, concise verification results.\n"
+        : "---\nname: " +
+          nm +
+          "\ndescription: 说明该技能的触发时机与核心执行准则\n---\n\n# " +
+          nm +
+          "\n\n1. 先读取相关上下文文件，确认边界后再执行修改。\n2. 输出简洁清晰的验证结果。\n";
     });
 
     $("skill-create-form").addEventListener("submit", function (ev) {

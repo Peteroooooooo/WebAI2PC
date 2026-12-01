@@ -26,7 +26,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.error
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 import urllib.request
 import zipfile
 
@@ -79,6 +79,8 @@ from cosmos_mcp.launcher.daemon import (
 
 GITHUB_REPO_SLUG = "cosmosomo/WebAI2PC"
 DEFAULT_GITHUB_API_BASE = "https://api.github.com"
+DEFAULT_GITHUB_WEB_BASE = "https://github.com"
+DEFAULT_GITHUB_RAW_BASE = "https://raw.githubusercontent.com"
 DEFAULT_CODELOAD_BASE = "https://codeload.github.com"
 MAX_UPDATE_ARCHIVE_BYTES = 80 * 1024 * 1024  # 80 MiB
 MAX_EXTRACTED_TOTAL_BYTES = 260 * 1024 * 1024  # 260 MiB zip-bomb guard
@@ -308,14 +310,26 @@ def _apply_mirror_to_url(raw_url: str, mirror_base: str) -> str:
     host = (parsed.hostname or "").strip().lower()
     if host in ("127.0.0.1", "localhost", "::1") or clean_u.startswith(clean_m):
         return clean_u
-    if host in ("github.com", "codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+    if host in (
+        "github.com",
+        "codeload.github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ):
         return f"{clean_m}/{clean_u}"
     return clean_u
 
 
 def _extract_trusted_env_hosts() -> set[str]:
     trusted: set[str] = set()
-    for env_key in ("COSMOS_UPDATE_MIRROR", "COSMOS_UPDATE_ARCHIVE_URL", "COSMOS_UPDATE_API_BASE"):
+    for env_key in (
+        "COSMOS_UPDATE_MIRROR",
+        "COSMOS_UPDATE_ARCHIVE_URL",
+        "COSMOS_UPDATE_API_BASE",
+        "COSMOS_UPDATE_WEB_BASE",
+        "COSMOS_UPDATE_RAW_BASE",
+    ):
         raw_val = (os.environ.get(env_key) or "").strip()
         if not raw_val:
             continue
@@ -442,6 +456,125 @@ def _http_get_bytes_with_proxy_fallback(
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(f"Failed fetching URL: {url}")
+
+
+class _NoFollowRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Capture HTTP 30x `Location` header without following into HTML bodies."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+def _http_probe_redirect_location_with_proxy_fallback(
+    url: str,
+    *,
+    timeout_sec: float = 8.0,
+) -> Tuple[int, str, str]:
+    """Send a lightweight GET without following redirects; return `(status_code, location_or_url, proxy_used)`."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").strip().lower()
+    scheme = (parsed.scheme or "https").lower()
+    openers: List[Tuple[str, urllib.request.OpenerDirector]] = []
+    no_redir = _NoFollowRedirectHandler()
+
+    raw_proxy = detect_configured_proxy(scheme=scheme, target_host=host)
+    if raw_proxy:
+        p_scheme = (urlsplit(raw_proxy).scheme or "").lower()
+        if p_scheme in ("http", "https"):
+            px_handler = urllib.request.ProxyHandler({"http": raw_proxy, "https": raw_proxy})
+            openers.append((raw_proxy, urllib.request.build_opener(px_handler, no_redir)))
+
+    openers.append(("", urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redir)))
+    headers = {
+        "User-Agent": "Cosmos-MCP-Updater/1.2",
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+    }
+    last_exc: Optional[BaseException] = None
+    for idx, (proxy_label, opener) in enumerate(openers):
+        has_next = idx + 1 < len(openers)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=max(1.0, float(timeout_sec))) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                if proxy_label and has_next and status in PROXY_FALLBACK_HTTP_CODES:
+                    continue
+                final_u = str(getattr(resp, "geturl", lambda: url)() or url)
+                return status, final_u, proxy_label
+        except urllib.error.HTTPError as http_err:
+            code = int(getattr(http_err, "code", 0) or 0)
+            if proxy_label and has_next and code in PROXY_FALLBACK_HTTP_CODES:
+                last_exc = http_err
+                continue
+            loc = ""
+            if http_err.headers is not None:
+                loc = str(http_err.headers.get("Location") or "").strip()
+            with contextlib.suppress(Exception):
+                http_err.close()
+            return code, loc, proxy_label
+        except Exception as exc:
+            last_exc = exc
+            if proxy_label and has_next:
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return 0, "", ""
+
+
+_RELEASE_TAG_PATH_RE = re.compile(r"/releases/tag/([^/?#]+)")
+_PKG_VERSION_ASSIGN_RE = re.compile(r"""(?m)^\s*(?:__version__|version)\s*=\s*['"]([^'"]+)['"]""")
+
+
+def _probe_rate_limit_free_web_release(
+    web_base: str,
+    mirror_base: str,
+    *,
+    timeout_sec: float = 8.0,
+) -> Tuple[str, str]:
+    """Resolve latest release tag via `github.com/<owner>/<repo>/releases/latest` 302 redirect (no API rate limit)."""
+    raw_u = f"{web_base}/{GITHUB_REPO_SLUG}/releases/latest"
+    eff_u = _apply_mirror_to_url(raw_u, mirror_base) if mirror_base else raw_u
+    if not _is_allowed_download_url(eff_u):
+        return "", ""
+    with contextlib.suppress(Exception):
+        st, loc_or_url, px = _http_probe_redirect_location_with_proxy_fallback(eff_u, timeout_sec=timeout_sec)
+        if st in (200, 301, 302, 303, 307, 308) and loc_or_url:
+            m_tag = _RELEASE_TAG_PATH_RE.search(loc_or_url)
+            if m_tag:
+                tag = unquote(m_tag.group(1)).strip()
+                if tag:
+                    return tag, px
+    return "", ""
+
+
+def _probe_rate_limit_free_raw_main_version(
+    raw_base: str,
+    mirror_base: str,
+    *,
+    timeout_sec: float = 8.0,
+) -> Tuple[str, str]:
+    """Read package version from `raw.githubusercontent.com` when GitHub REST API is 403/429 rate-limited."""
+    for rel_path in ("src/cosmos_mcp/__init__.py", "pyproject.toml"):
+        raw_u = f"{raw_base}/{GITHUB_REPO_SLUG}/main/{rel_path}"
+        eff_u = _apply_mirror_to_url(raw_u, mirror_base) if mirror_base else raw_u
+        if not _is_allowed_download_url(eff_u):
+            continue
+        with contextlib.suppress(Exception):
+            st, body, px = _http_get_bytes_with_proxy_fallback(
+                eff_u,
+                timeout_sec=min(float(timeout_sec), 6.0),
+                accept="text/plain, */*",
+                max_bytes=65536,
+                enforce_download_allowlist=True,
+            )
+            if st == 200 and body:
+                txt = body.decode("utf-8", errors="replace")
+                m_ver = _PKG_VERSION_ASSIGN_RE.search(txt)
+                if m_ver:
+                    ver = m_ver.group(1).strip().lstrip("vV")
+                    if ver:
+                        return ver, px
+    return "", ""
 
 
 def _parse_sha256_from_checksum_manifest(
@@ -622,10 +755,17 @@ def check_for_updates(
     tunnel_impact = _inspect_tunnel_impact(st_root, prefix=eff_p)
 
     api_base = (os.environ.get("COSMOS_UPDATE_API_BASE") or DEFAULT_GITHUB_API_BASE).strip().rstrip("/")
+    web_base = (os.environ.get("COSMOS_UPDATE_WEB_BASE") or DEFAULT_GITHUB_WEB_BASE).strip().rstrip("/")
+    raw_base = (os.environ.get("COSMOS_UPDATE_RAW_BASE") or DEFAULT_GITHUB_RAW_BASE).strip().rstrip("/")
     override_archive_url = (os.environ.get("COSMOS_UPDATE_ARCHIVE_URL") or "").strip()
     mirror_base = (os.environ.get("COSMOS_UPDATE_MIRROR") or "").strip()
+    allow_web_fallback = (api_base == DEFAULT_GITHUB_API_BASE) or bool(
+        (os.environ.get("COSMOS_UPDATE_WEB_BASE") or "").strip()
+        or (os.environ.get("COSMOS_UPDATE_RAW_BASE") or "").strip()
+    )
 
     fallback_to_main = False
+    raw_main_resolved = False
     eff_channel = req_channel
     proxy_used = ""
     latest_version = current_version
@@ -649,6 +789,72 @@ def check_for_updates(
             if status_code == 404:
                 fallback_to_main = True
                 eff_channel = "main"
+            elif status_code in (403, 429) and allow_web_fallback:
+                web_tag, web_px = _probe_rate_limit_free_web_release(
+                    web_base,
+                    mirror_base,
+                    timeout_sec=timeout_sec,
+                )
+                if web_tag:
+                    proxy_used = web_px
+                    latest_version = web_tag.lstrip("vV") or current_version
+                    portable_zip_name = f"Cosmos-MCP-{web_tag}.zip" if web_tag.lower().startswith("v") else f"Cosmos-MCP-v{latest_version}.zip"
+                    download_url = f"{DEFAULT_CODELOAD_BASE}/{GITHUB_REPO_SLUG}/zip/refs/tags/{web_tag}"
+                    if not expected_sha256:
+                        sums_u = f"{web_base}/{GITHUB_REPO_SLUG}/releases/download/{web_tag}/SHA256SUMS.txt"
+                        eff_sums_u = _apply_mirror_to_url(sums_u, mirror_base) if mirror_base else sums_u
+                        if _is_allowed_download_url(eff_sums_u):
+                            with contextlib.suppress(Exception):
+                                cs_st, cs_raw, _ = _http_get_bytes_with_proxy_fallback(
+                                    eff_sums_u,
+                                    timeout_sec=min(float(timeout_sec), 5.0),
+                                    accept="text/plain, */*",
+                                    max_bytes=65536,
+                                    enforce_download_allowlist=True,
+                                )
+                                if cs_st == 200 and cs_raw:
+                                    parsed_cs = _parse_sha256_from_checksum_manifest(
+                                        cs_raw.decode("utf-8", errors="replace"),
+                                        portable_zip_name,
+                                        allow_bare_single_hash=False,
+                                    )
+                                    if _is_valid_sha256_hex(parsed_cs):
+                                        expected_sha256 = parsed_cs
+                                        download_url = f"{web_base}/{GITHUB_REPO_SLUG}/releases/download/{web_tag}/{portable_zip_name}"
+                else:
+                    raw_ver, raw_px = _probe_rate_limit_free_raw_main_version(
+                        raw_base,
+                        mirror_base,
+                        timeout_sec=timeout_sec,
+                    )
+                    if raw_ver:
+                        proxy_used = raw_px
+                        fallback_to_main = True
+                        raw_main_resolved = True
+                        eff_channel = "main"
+                        latest_version = raw_ver
+                        download_url = f"{DEFAULT_CODELOAD_BASE}/{GITHUB_REPO_SLUG}/zip/refs/heads/main"
+                    else:
+                        return {
+                            "ok": False,
+                            "error_code": f"ERR_HTTP_{status_code}",
+                            "error": f"查询更新接口返回 HTTP {status_code}",
+                            "channel": req_channel,
+                            "fallback_to_main": False,
+                            "current_version": current_version,
+                            "current_revision": current_revision,
+                            "current_commit": current_commit,
+                            "latest_version": "",
+                            "latest_commit": "",
+                            "update_available": False,
+                            "download_url": "",
+                            "expected_sha256": "",
+                            "signature_ed25519": "",
+                            "signature_url": "",
+                            "release_notes": "",
+                            "proxy_used": proxy_used,
+                            "tunnel_impact": tunnel_impact,
+                        }
             elif status_code != 200:
                 return {
                     "ok": False,
@@ -721,7 +927,7 @@ def check_for_updates(
                         signature_url = rel_sig_url
                     release_notes = str(rel_doc.get("body") or "").strip()
 
-        if eff_channel == "main":
+        if eff_channel == "main" and not raw_main_resolved:
             main_api_url = f"{api_base}/repos/{GITHUB_REPO_SLUG}/commits/main"
             status_m, raw_m, px_m = _http_get_bytes_with_proxy_fallback(
                 main_api_url,
@@ -730,7 +936,38 @@ def check_for_updates(
                 max_bytes=4 * 1024 * 1024,
             )
             proxy_used = px_m
-            if status_m != 200:
+            if status_m in (403, 429) and allow_web_fallback:
+                raw_ver_m, raw_px_m = _probe_rate_limit_free_raw_main_version(
+                    raw_base,
+                    mirror_base,
+                    timeout_sec=timeout_sec,
+                )
+                if raw_ver_m:
+                    proxy_used = raw_px_m
+                    latest_version = raw_ver_m
+                    download_url = f"{DEFAULT_CODELOAD_BASE}/{GITHUB_REPO_SLUG}/zip/refs/heads/main"
+                else:
+                    return {
+                        "ok": False,
+                        "error_code": f"ERR_HTTP_{status_m}",
+                        "error": f"查询主干提交接口返回 HTTP {status_m}",
+                        "channel": req_channel,
+                        "fallback_to_main": fallback_to_main,
+                        "current_version": current_version,
+                        "current_revision": current_revision,
+                        "current_commit": current_commit,
+                        "latest_version": "",
+                        "latest_commit": "",
+                        "update_available": False,
+                        "download_url": "",
+                        "expected_sha256": "",
+                        "signature_ed25519": "",
+                        "signature_url": "",
+                        "release_notes": "",
+                        "proxy_used": proxy_used,
+                        "tunnel_impact": tunnel_impact,
+                    }
+            elif status_m != 200:
                 return {
                     "ok": False,
                     "error_code": f"ERR_HTTP_{status_m}",
@@ -751,29 +988,30 @@ def check_for_updates(
                     "proxy_used": proxy_used,
                     "tunnel_impact": tunnel_impact,
                 }
-            commit_doc = json.loads(raw_m.decode("utf-8", errors="replace"))
-            latest_commit = str(commit_doc.get("sha") or "").strip().lower()
-            if commit_doc.get("version"):
-                latest_version = str(commit_doc["version"]).strip().lstrip("vV")
-            commit_inner = commit_doc.get("commit") if isinstance(commit_doc.get("commit"), dict) else {}
-            msg = str(commit_inner.get("message") or commit_doc.get("message") or "").strip()
-            committer_info = commit_inner.get("committer") if isinstance(commit_inner.get("committer"), dict) else {}
-            author_info = commit_inner.get("author") if isinstance(commit_inner.get("author"), dict) else {}
-            c_date = str(committer_info.get("date") or author_info.get("date") or "").strip()
-            summary_line = msg.splitlines()[0].strip() if msg else ""
-            release_notes = f"{summary_line} ({c_date})" if (summary_line and c_date) else (summary_line or c_date)
-            download_url = (
-                str(commit_doc.get("download_url") or "").strip()
-                or f"{DEFAULT_CODELOAD_BASE}/{GITHUB_REPO_SLUG}/zip/refs/heads/main"
-            )
-            if not expected_sha256 and commit_doc.get("expected_sha256"):
-                cand_m_sha = _normalize_sha256_input(str(commit_doc["expected_sha256"]))
-                if _is_valid_sha256_hex(cand_m_sha):
-                    expected_sha256 = cand_m_sha
-            if not signature_ed25519 and commit_doc.get("signature_ed25519"):
-                signature_ed25519 = str(commit_doc["signature_ed25519"]).strip()
-            if not signature_url and commit_doc.get("signature_url"):
-                signature_url = str(commit_doc["signature_url"]).strip()
+            else:
+                commit_doc = json.loads(raw_m.decode("utf-8", errors="replace"))
+                latest_commit = str(commit_doc.get("sha") or "").strip().lower()
+                if commit_doc.get("version"):
+                    latest_version = str(commit_doc["version"]).strip().lstrip("vV")
+                commit_inner = commit_doc.get("commit") if isinstance(commit_doc.get("commit"), dict) else {}
+                msg = str(commit_inner.get("message") or commit_doc.get("message") or "").strip()
+                committer_info = commit_inner.get("committer") if isinstance(commit_inner.get("committer"), dict) else {}
+                author_info = commit_inner.get("author") if isinstance(commit_inner.get("author"), dict) else {}
+                c_date = str(committer_info.get("date") or author_info.get("date") or "").strip()
+                summary_line = msg.splitlines()[0].strip() if msg else ""
+                release_notes = f"{summary_line} ({c_date})" if (summary_line and c_date) else (summary_line or c_date)
+                download_url = (
+                    str(commit_doc.get("download_url") or "").strip()
+                    or f"{DEFAULT_CODELOAD_BASE}/{GITHUB_REPO_SLUG}/zip/refs/heads/main"
+                )
+                if not expected_sha256 and commit_doc.get("expected_sha256"):
+                    cand_m_sha = _normalize_sha256_input(str(commit_doc["expected_sha256"]))
+                    if _is_valid_sha256_hex(cand_m_sha):
+                        expected_sha256 = cand_m_sha
+                if not signature_ed25519 and commit_doc.get("signature_ed25519"):
+                    signature_ed25519 = str(commit_doc["signature_ed25519"]).strip()
+                if not signature_url and commit_doc.get("signature_url"):
+                    signature_url = str(commit_doc["signature_url"]).strip()
     except Exception as exc:
         return {
             "ok": False,

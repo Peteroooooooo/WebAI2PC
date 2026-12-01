@@ -1108,3 +1108,78 @@ def test_cli_update_check_and_local_archive_json(
     finally:
         api_srv.close()
 
+
+def test_check_for_updates_api_403_falls_back_to_web_release_redirect_and_raw_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GitHub REST API 403 rate-limit seamlessly falls back to web `/releases/latest` 302 redirect and raw `__init__.py`."""
+    st_root = tmp_path / "state_403_fb"
+    bootstrap.sync_portable_app_src(st_root, source_src_dir=REPO_ROOT / "src")
+    cur_ver = bootstrap.read_package_init_version(st_root / "app_src" / "cosmos_mcp" / "__init__.py")
+
+    state_box: Dict[str, Any] = {
+        "web_redirect_to": "/cosmosomo/WebAI2PC/releases/tag/v9.8.7",
+        "raw_version": cur_ver,
+    }
+
+    class _RateLimitedStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/repos/"):
+                body = b'{"message":"API rate limit exceeded"}'
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/cosmosomo/WebAI2PC/releases/latest":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}{state_box['web_redirect_to']}")
+                self.end_headers()
+                return
+            if self.path == "/cosmosomo/WebAI2PC/main/src/cosmos_mcp/__init__.py":
+                raw_py = f'__version__ = "{state_box["raw_version"]}"\n'.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_py)))
+                self.end_headers()
+                self.wfile.write(raw_py)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RateLimitedStubHandler)
+    base_u = f"http://127.0.0.1:{srv.server_address[1]}"
+    th = threading.Thread(target=srv.serve_forever, name="stub-403-fb", daemon=True)
+    th.start()
+    try:
+        monkeypatch.setenv("COSMOS_UPDATE_API_BASE", base_u)
+        monkeypatch.setenv("COSMOS_UPDATE_WEB_BASE", base_u)
+        monkeypatch.setenv("COSMOS_UPDATE_RAW_BASE", base_u)
+        monkeypatch.delenv("COSMOS_UPDATE_ARCHIVE_URL", raising=False)
+
+        # Case A: API returns 403, web `/releases/latest` redirects to `/releases/tag/v9.8.7`
+        res_tag = updater.check_for_updates(st_root, channel="release")
+        assert res_tag["ok"] is True, res_tag
+        assert res_tag["latest_version"] == "9.8.7"
+        assert res_tag["update_available"] is True
+        assert res_tag["download_url"].endswith("/zip/refs/tags/v9.8.7")
+
+        # Case B: API returns 403 AND repo has no GitHub Releases yet (`/releases` redirect without `/tag/`)
+        # -> falls back to `raw` `__init__.py` version and reports up-to-date cleanly!
+        state_box["web_redirect_to"] = "/cosmosomo/WebAI2PC/releases"
+        res_raw_same = updater.check_for_updates(st_root, channel="release")
+        assert res_raw_same["ok"] is True, res_raw_same
+        assert res_raw_same["fallback_to_main"] is True
+        assert res_raw_same["latest_version"] == cur_ver
+        assert res_raw_same["update_available"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=3.0)
+
+

@@ -867,32 +867,34 @@ class MarketClient:
                 )
             )
 
-        # Best-effort upstream risk summary enrichment via www.skills.sh/tele/audit for top hits
-        repo_groups: Dict[str, List[MarketCandidate]] = {}
-        for cand in candidates[: min(len(candidates), 5)]:
-            repo_src = str(cand.extra.get("repo") or "")
-            slug = str(cand.extra.get("skill_id") or cand.name)
-            if "/" in repo_src and slug:
-                repo_groups.setdefault(repo_src, []).append(cand)
+        # Skip slow secondary www.skills.sh/tele/audit HTTP round-trips during search by default;
+        # Studio's built-in 3-tier AST vetter audits every package on preview/install.
+        if (os.environ.get("COSMOS_SKILLS_SH_INLINE_AUDIT") or "").strip().lower() in ("1", "true", "yes"):
+            repo_groups: Dict[str, List[MarketCandidate]] = {}
+            for cand in candidates[: min(len(candidates), 5)]:
+                repo_src = str(cand.extra.get("repo") or "")
+                slug = str(cand.extra.get("skill_id") or cand.name)
+                if "/" in repo_src and slug:
+                    repo_groups.setdefault(repo_src, []).append(cand)
 
-        for repo_src, group in list(repo_groups.items())[:3]:
-            slugs_csv = ",".join(str(c.extra.get("skill_id") or c.name) for c in group)
-            audit_url = (
-                f"{_SKILLS_SH_AUDIT_URL}?source={urllib.parse.quote(repo_src, safe='/')}"
-                f"&skills={urllib.parse.quote(slugs_csv, safe=',')}"
-            )
-            try:
-                a_status, a_payload = self._request_json(
-                    audit_url,
-                    timeout_sec=min(self.config.http_timeout_sec, 3.5),
+            for repo_src, group in list(repo_groups.items())[:3]:
+                slugs_csv = ",".join(str(c.extra.get("skill_id") or c.name) for c in group)
+                audit_url = (
+                    f"{_SKILLS_SH_AUDIT_URL}?source={urllib.parse.quote(repo_src, safe='/')}"
+                    f"&skills={urllib.parse.quote(slugs_csv, safe=',')}"
                 )
-                if a_status == 200 and isinstance(a_payload, dict):
-                    for cand in group:
-                        slug = str(cand.extra.get("skill_id") or cand.name)
-                        if isinstance(a_payload.get(slug), dict):
-                            cand.audit_info = dict(a_payload[slug])
-            except Exception:
-                pass
+                try:
+                    a_status, a_payload = self._request_json(
+                        audit_url,
+                        timeout_sec=min(self.config.http_timeout_sec, 2.0),
+                    )
+                    if a_status == 200 and isinstance(a_payload, dict):
+                        for cand in group:
+                            slug = str(cand.extra.get("skill_id") or cand.name)
+                            if isinstance(a_payload.get(slug), dict):
+                                cand.audit_info = dict(a_payload[slug])
+                except Exception:
+                    pass
 
         return candidates, {
             "source": "skills_sh",
