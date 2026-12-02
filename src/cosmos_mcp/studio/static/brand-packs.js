@@ -2698,6 +2698,8 @@
     "写操作强制要求显式 ID": "Require ID on Writes",
     "新领号会话默认只读（防换号越界写）": "New Sessions Default to Read-Only (Prevent ID-Swap Writes)",
     "开启后新签发的会话默认仅限只读浏览，需在下方会话雷达中手动放开或绑定目录后才可写入与运行": "Newly issued sessions start in read-only mode until unlocked or bound to a folder in the radar below",
+    "仅允许预建令牌（拒铸临时新号）": "Preset Tokens Only (Refuse Auto-Minting)",
+    "开启后未命中预锁令牌时直接报错引导回填指定 caller，不再签发临时 sid 会话": "Reject unregistered callers without minting temporary sid-* tokens and instruct the model to pass its pre-assigned caller token",
     "复制预锁会话词": "Copy Locked Session Prompt",
     "为当前工作目录预建锁定会话 ID 并复制首句唤醒词": "Mint a directory-locked session ID for this workspace and copy its wake prompt",
     "预建锁定会话失败": "Failed to mint locked session",

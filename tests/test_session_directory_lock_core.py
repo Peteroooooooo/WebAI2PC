@@ -68,7 +68,7 @@ def dual_subproject_env(tmp_path: Path) -> Tuple[Path, Path, Path, Path, Path, W
 
 def test_mindboard_policy_constants_normalization_and_core_exports() -> None:
     assert MINDBOARD_SESSION_ID_POLICIES == ("auto", "nudge", "required_fast", "strict")
-    assert MINDBOARD_NEW_SESSION_PERMISSIONS == ("inherit", "readonly")
+    assert MINDBOARD_NEW_SESSION_PERMISSIONS == ("inherit", "readonly", "deny")
     assert SESSION_LOCK_MODES == ("unlocked", "write_fence", "full_jail")
     assert SESSION_MAX_TIERS == ("inherit", "readonly")
 

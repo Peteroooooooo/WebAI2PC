@@ -1985,7 +1985,62 @@ class KernelDispatcher:
         echo_top_fields: Dict[str, Any] = {}
         setattr(ctx, "_session_handshake_handled", True)
 
-        if mb_active and mb_mode != "off" and sid_pol == "strict":
+        if mb_active and mb_mode != "off" and new_sess_perm == "deny":
+            if not is_empty_tok and not is_new_tok and not is_dirty_tok:
+                active_profile = compat_get_session_security_profile(
+                    st_root, cand_tok, guard=guard_obj, isolation=mb_iso
+                )
+            if active_profile is None:
+                deny_reason = (
+                    "Missing required `caller` session token"
+                    if is_empty_tok
+                    else (
+                        "`caller='new'` is not accepted because temporary session minting is disabled"
+                        if is_new_tok
+                        else f"Session token `{cand_tok}` is not pre-registered on this server"
+                    )
+                )
+                deny_err: Dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_ID_REQUIRED",
+                    "preset_only": True,
+                    "blocked_by_guardrail": True,
+                    "blocked_by_session_lock": True,
+                    "tool": resolved_name,
+                    "assigned_session_id": None,
+                    **({"invalid_caller": cand_tok} if not is_empty_tok else {}),
+                    "error": (
+                        f"[PRESET SESSION_ID REQUIRED] (ERR_SESSION_ID_REQUIRED): {deny_reason}; "
+                        f"this server runs in preset-token-only mode (`new_session_permission='deny'`) and never mints "
+                        f"temporary `sid-*` tokens. Look up the exact pre-assigned `caller` token in your task prompt "
+                        f"(for example `caller='eval_...'`) and retry `{resolved_name}` with that exact `caller` unchanged."
+                    ),
+                }
+                deny_err = self.rewrite_prefix_in_payload(deny_err)
+                if notice is not None:
+                    deny_err = {"_policy_change_notice": notice, **deny_err}
+                dur_ms = round((time.monotonic() - t0) * 1000, 2)
+                self._emit_audit(
+                    AuditEvent(
+                        call_id=call_id,
+                        ts=time.time(),
+                        caller=cand_tok,
+                        tool=name,
+                        resolved_tool=resolved_name,
+                        base_name=base_name,
+                        safety_band=spec.safety_band.value,
+                        tier=self.policy.tier_key,
+                        ok=False,
+                        duration_ms=dur_ms,
+                        error=str(deny_err.get("error") or ""),
+                        blocked_reason="preset_session_id_required",
+                        target_path=self._resolve_audit_target_path(base_name, norm_args, deny_err),
+                    )
+                )
+                return deny_err, True
+            sid_deny_ok = str(active_profile.get("session_id") or cand_tok)
+            echo_top_fields = {"session_id": sid_deny_ok}
+        elif mb_active and mb_mode != "off" and sid_pol == "strict":
             if not is_empty_tok and not is_new_tok and not is_dirty_tok:
                 active_profile = compat_get_session_security_profile(
                     st_root, cand_tok, guard=guard_obj, isolation=mb_iso

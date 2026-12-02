@@ -7353,7 +7353,12 @@
       src.session_id_policy === "strict"
         ? src.session_id_policy
         : "auto";
-    var newSessPerm = src.new_session_permission === "readonly" ? "readonly" : "inherit";
+    var newSessPerm =
+      src.new_session_permission === "deny"
+        ? "deny"
+        : src.new_session_permission === "readonly"
+        ? "readonly"
+        : "inherit";
     var instMode =
       src.instructions_mode === "off" || src.instructions_mode === "proactive"
         ? src.instructions_mode
@@ -7413,6 +7418,9 @@
 
     if ($("chk-mindboard-new-session-readonly")) {
       $("chk-mindboard-new-session-readonly").checked = mb.new_session_permission === "readonly";
+    }
+    if ($("chk-mindboard-new-session-deny")) {
+      $("chk-mindboard-new-session-deny").checked = mb.new_session_permission === "deny";
     }
     if ($("chk-mindboard-readonly-post")) {
       $("chk-mindboard-readonly-post").checked = Boolean(mb.readonly_allow_post);
@@ -8016,9 +8024,30 @@
 
     if ($("chk-mindboard-new-session-readonly")) {
       $("chk-mindboard-new-session-readonly").addEventListener("change", function () {
+        var roChecked = Boolean($("chk-mindboard-new-session-readonly").checked);
+        if (roChecked && $("chk-mindboard-new-session-deny")) {
+          $("chk-mindboard-new-session-deny").checked = false;
+        }
         saveMindboardPolicyPatch({
-          new_session_permission: $("chk-mindboard-new-session-readonly").checked ? "readonly" : "inherit",
+          new_session_permission: roChecked ? "readonly" : "inherit",
         });
+      });
+    }
+
+    if ($("chk-mindboard-new-session-deny")) {
+      $("chk-mindboard-new-session-deny").addEventListener("change", function () {
+        var denyChecked = Boolean($("chk-mindboard-new-session-deny").checked);
+        if (denyChecked && $("chk-mindboard-new-session-readonly")) {
+          $("chk-mindboard-new-session-readonly").checked = false;
+        }
+        var curMb = resolveEffectiveMindboardPolicy(state.tools_center || {}, state);
+        var patch = {
+          new_session_permission: denyChecked ? "deny" : "inherit",
+        };
+        if (denyChecked && (curMb.session_id_policy === "auto" || curMb.session_id_policy === "nudge")) {
+          patch.session_id_policy = "strict";
+        }
+        saveMindboardPolicyPatch(patch);
       });
     }
 

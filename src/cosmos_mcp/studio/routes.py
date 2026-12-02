@@ -104,7 +104,7 @@ except Exception:
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATIONS: Tuple[str, ...] = ("per_workspace", "global")
 MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "required_fast", "strict")
-MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly", "deny")
 MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
 MINDBOARD_PIGGYBACK_MODES: Tuple[str, ...] = ("all_tools", "mindboard_only", "off")
 MINDBOARD_SCOPE_GUARDS: Tuple[str, ...] = ("record_only", "lock_initial")
@@ -128,7 +128,15 @@ DEFAULT_MINDBOARD_POLICY: Dict[str, Any] = {
 }
 
 ALLOWED_MINDBOARD_POLICY_KEYS: Tuple[str, ...] = tuple(
-    dict.fromkeys([*DEFAULT_MINDBOARD_POLICY.keys(), "new_session_permission"])
+    dict.fromkeys(
+        [
+            *DEFAULT_MINDBOARD_POLICY.keys(),
+            "new_session_permission",
+            "preset_only",
+            "requested_session_id_policy",
+            "requested_new_session_permission",
+        ]
+    )
 )
 
 from cosmos_mcp.launcher import cf_workers_gateway as cfgw
@@ -2077,6 +2085,12 @@ def _normalize_mindboard_policy(
             raise ValueError(f"未知的思考工作台策略字段：{', '.join(unknown_keys)}")
 
     prev_mode = str(out.get("mode") or "solo")
+    raw_sid_val = raw.get("session_id_policy")
+    sid_is_preset_alias = isinstance(raw_sid_val, str) and raw_sid_val.strip().lower() == "preset_only"
+    if sid_is_preset_alias:
+        out["session_id_policy"] = "strict"
+        if "new_session_permission" not in raw or raw["new_session_permission"] is None:
+            out["new_session_permission"] = "deny"
 
     enum_specs: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         ("mode", MINDBOARD_MODES),
@@ -2087,6 +2101,8 @@ def _normalize_mindboard_policy(
         ("scope_guard", MINDBOARD_SCOPE_GUARDS),
     )
     for key, allowed in enum_specs:
+        if key == "session_id_policy" and sid_is_preset_alias:
+            continue
         if key in raw and raw[key] is not None:
             cand = str(raw[key]).strip().lower()
             if cand in allowed:
@@ -2109,6 +2125,19 @@ def _normalize_mindboard_policy(
                 raise ValueError(
                     f"非法的 new_session_permission 取值 `{raw_nsp}`（可选值：{', '.join(MINDBOARD_NEW_SESSION_PERMISSIONS)}）。"
                 )
+
+    if "preset_only" in raw and raw["preset_only"] is not None:
+        preset_flag = parse_bool_flag(raw["preset_only"], default=False)
+        if preset_flag:
+            out["new_session_permission"] = "deny"
+            if ("session_id_policy" not in raw or raw["session_id_policy"] is None) and out.get("session_id_policy") in ("auto", "nudge"):
+                out["session_id_policy"] = "strict"
+        elif (
+            ("new_session_permission" not in raw or raw["new_session_permission"] is None)
+            and not sid_is_preset_alias
+            and out.get("new_session_permission") == "deny"
+        ):
+            out["new_session_permission"] = "inherit"
 
     if "max_piggyback_chars" in raw and raw["max_piggyback_chars"] is not None:
         raw_chars = raw["max_piggyback_chars"]
@@ -5942,14 +5971,21 @@ def mount_standalone_status_ui(
         mb_pol = _get_effective_mindboard_policy(policy, extra_cfg=extra_cfg)
 
         act = str(
-            data.get("action") or ("mint_preset" if not data.get("session_id") else "update")
+            data.get("action")
+            or ("batch_update" if isinstance(data.get("batch"), list) else ("mint_preset" if not data.get("session_id") else "update"))
         ).strip().lower()
-        if act not in ("mint_preset", "update"):
+        if act not in ("mint_preset", "update", "batch_update"):
             return JSONResponse(
-                {"ok": False, "error": f"不支持的会话锁定操作 `{act}`（可选值：mint_preset, update）。"},
+                {"ok": False, "error": f"不支持的会话锁定操作 `{act}`（可选值：mint_preset, update, batch_update）。"},
                 status_code=400,
                 headers={"Cache-Control": "no-store"},
             )
+
+        include_overview = (
+            parse_bool_flag(data.get("include_overview"), default=True)
+            if "include_overview" in data and data.get("include_overview") is not None
+            else (act != "batch_update")
+        )
 
         def _parse_roots_input(raw_roots: Any) -> Optional[List[str]]:
             if raw_roots is None:
@@ -6013,6 +6049,86 @@ def mount_standalone_status_ui(
             if "allow_native_shell" in data and data.get("allow_native_shell") is not None:
                 eff_shell = parse_bool_flag(data.get("allow_native_shell"), default=True)
 
+            if act == "batch_update":
+                raw_batch = data.get("batch")
+                if not isinstance(raw_batch, list) or not raw_batch:
+                    raise ValueError("batch_update 需要提供非空的 batch 列表。")
+                batch_out: List[Dict[str, Any]] = []
+                iso_val = str(mb_pol.get("isolation") or "per_workspace")
+                ws_val = getattr(policy, "primary_workspace", None)
+                for item in raw_batch:
+                    if not isinstance(item, Mapping):
+                        raise ValueError("batch 中的每一项都必须是对象。")
+                    b_sid = str(item.get("session_id") or "").strip()
+                    if not b_sid or is_dirty_session_placeholder(b_sid) or b_sid.lower() == "new":
+                        raise ValueError(f"非法的目标会话 ID `{b_sid}`。")
+                    b_roots = _parse_roots_input(item.get("locked_roots")) if "locked_roots" in item else None
+                    b_lm_raw = item.get("lock_mode")
+                    b_mt_raw = item.get("max_tier")
+                    b_lm: Optional[str] = None
+                    b_mt: Optional[str] = None
+                    if b_lm_raw is not None:
+                        b_lm_c = str(b_lm_raw).strip().lower()
+                        if b_lm_c == "readonly":
+                            b_mt = "readonly"
+                            b_lm = "full_jail" if (b_roots and len(b_roots) > 0) else "unlocked"
+                        elif b_lm_c in VALID_SESSION_LOCK_MODES:
+                            b_lm = b_lm_c
+                        else:
+                            raise ValueError(f"非法的 lock_mode `{b_lm_raw}`。")
+                    if b_mt_raw is not None:
+                        b_mt_c = str(b_mt_raw).strip().lower()
+                        if b_mt_c not in VALID_SESSION_MAX_TIERS:
+                            raise ValueError(f"非法的 max_tier `{b_mt_raw}`。")
+                        b_mt = b_mt_c
+                    b_shell = (
+                        parse_bool_flag(item.get("allow_native_shell"), default=True)
+                        if "allow_native_shell" in item and item.get("allow_native_shell") is not None
+                        else None
+                    )
+                    b_lbl = (
+                        str(item["custom_label"]).strip()[:120]
+                        if "custom_label" in item and item.get("custom_label") is not None
+                        else None
+                    )
+                    b_cwd: Optional[str] = None
+                    if "default_cwd" in item and item.get("default_cwd") is not None:
+                        raw_bdc = str(item.get("default_cwd") or "").strip()
+                        if raw_bdc:
+                            bdc_p = _parse_roots_input([raw_bdc])
+                            b_cwd = bdc_p[0] if bdc_p else raw_bdc
+                        else:
+                            b_cwd = ""
+                    elif b_roots is not None:
+                        b_cwd = b_roots[0] if b_roots else ""
+                    prof_b = compat_update_session_lock_policy(
+                        policy.state_root,
+                        b_sid,
+                        custom_label=b_lbl,
+                        default_cwd=b_cwd,
+                        locked_roots=b_roots,
+                        lock_mode=b_lm,
+                        max_tier=b_mt,
+                        allow_native_shell=b_shell,
+                        guard=policy.guard,
+                        isolation=iso_val,
+                        workspace_root=ws_val,
+                    )
+                    batch_out.append(prof_b)
+                resp_batch: Dict[str, Any] = {
+                    "ok": True,
+                    "action": "batch_update",
+                    "count": len(batch_out),
+                    "sessions": batch_out,
+                    "mindboard_policy": mb_pol,
+                    "message": f"已批量更新 {len(batch_out)} 个会话的锁定策略",
+                }
+                if include_overview:
+                    resp_batch["overview"] = _collect_mindboard_overview(
+                        policy, mb_pol, fallback_store=_mb_fallback_store, max_sessions=30, max_messages=30
+                    )
+                return _json_with_optional_cookie(resp_batch, request, minted)
+
             if act == "mint_preset":
                 mint_roots = parsed_roots if parsed_roots is not None else [str(policy.primary_workspace)]
                 if not mint_roots:
@@ -6025,6 +6141,7 @@ def mount_standalone_status_ui(
                 mint_cwd = str(data.get("default_cwd") or mint_roots[0]).strip()
                 folder_name = Path(mint_roots[0]).name or mint_roots[0]
                 mint_label = str(data.get("custom_label") or folder_name).strip()[:120]
+                explicit_mint_sid = str(data.get("session_id") or "").strip() or None
                 minted_prof = compat_mint_and_register_session(
                     policy.state_root,
                     prefix="sid",
@@ -6039,6 +6156,7 @@ def mount_standalone_status_ui(
                     guard=policy.guard,
                     isolation=str(mb_pol.get("isolation") or "per_workspace"),
                     workspace_root=getattr(policy, "primary_workspace", None),
+                    session_id=explicit_mint_sid,
                 )
                 sid = str(minted_prof["session_id"])
                 eff_pfx = policy.eff_prefix or "pc"
@@ -6065,12 +6183,16 @@ def mount_standalone_status_ui(
                     f"请在本次及后续所有工具调用中原样传入 caller=\"{sid}\"（切勿改传 'new' 或其他占位值）。"
                     f"请先调用 {eff_pfx}_get_status(caller=\"{sid}\") 核验会话与工作目录。"
                 )
-                overview_doc = _collect_mindboard_overview(
-                    policy,
-                    mb_pol,
-                    fallback_store=_mb_fallback_store,
-                    max_sessions=30,
-                    max_messages=30,
+                overview_doc = (
+                    _collect_mindboard_overview(
+                        policy,
+                        mb_pol,
+                        fallback_store=_mb_fallback_store,
+                        max_sessions=30,
+                        max_messages=30,
+                    )
+                    if include_overview
+                    else None
                 )
                 mint_msg = f"已为「{folder_name}」预建锁定会话 {sid}，唤醒提示词已复制"
                 if auto_upgraded_sid_pol:
@@ -6141,12 +6263,16 @@ def mount_standalone_status_ui(
             mb_pol = _save_mindboard_policy(policy, {"session_id_policy": "required_fast"})
             auto_upgraded_upd = True
 
-        overview_doc = _collect_mindboard_overview(
-            policy,
-            mb_pol,
-            fallback_store=_mb_fallback_store,
-            max_sessions=30,
-            max_messages=30,
+        overview_doc = (
+            _collect_mindboard_overview(
+                policy,
+                mb_pol,
+                fallback_store=_mb_fallback_store,
+                max_sessions=30,
+                max_messages=30,
+            )
+            if include_overview
+            else None
         )
         upd_msg = f"已保存会话「{sid_upd}」的目录锁定与权限设置"
         if auto_upgraded_upd:

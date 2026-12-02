@@ -210,9 +210,17 @@ REQUIRED_CALLER_DESCRIPTION: str = (
     "conversation (never invent placeholders like 'default' or 'main')"
 )
 
+PRESET_ONLY_CALLER_DESCRIPTION: str = (
+    "Required pre-assigned session token for this task/conversation "
+    "(for example 'eval_...' or 'sid-xxxxxx' provided in your prompt). "
+    "Temporary session minting is disabled on this server: "
+    "copy the exact pre-assigned `caller` token from your task prompt "
+    "and supply it unchanged on every tool call (do not use 'new' or placeholders)"
+)
+
 VALID_SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
 VALID_SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
-VALID_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+VALID_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly", "deny")
 
 
 def is_dirty_session_placeholder(raw: Any) -> bool:
@@ -261,6 +269,7 @@ def apply_dynamic_session_id_schema(
     """Dynamically decorate a copied tool `inputSchema` without mutating static `ToolSpec.input_schema`."""
     mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
     sid_pol = str(mb_pol.get("session_id_policy") or "auto").strip().lower()
+    new_sess_perm = str(mb_pol.get("new_session_permission") or "inherit").strip().lower()
     if mb_active and mb_mode == "off" and base_name not in ("think", "blackboard"):
         props_d = schema.get("properties")
         if isinstance(props_d, dict) and "session_id" in props_d:
@@ -274,12 +283,14 @@ def apply_dynamic_session_id_schema(
                 schema.pop("required", None)
         return schema
 
-    if mb_active and mb_mode != "off" and sid_pol in ("required_fast", "strict"):
+    if mb_active and mb_mode != "off" and (sid_pol in ("required_fast", "strict") or new_sess_perm == "deny"):
         props_req = dict(schema.get("properties") or {})
         caller_prop = dict(props_req.get("caller") or {"type": "string"})
         caller_prop["type"] = "string"
         caller_prop.pop("default", None)
-        caller_prop["description"] = REQUIRED_CALLER_DESCRIPTION
+        caller_prop["description"] = (
+            PRESET_ONLY_CALLER_DESCRIPTION if new_sess_perm == "deny" else REQUIRED_CALLER_DESCRIPTION
+        )
         props_req["caller"] = caller_prop
         schema["properties"] = props_req
         existing_req = [str(x) for x in (schema.get("required") or []) if str(x) != "caller"]
@@ -354,14 +365,30 @@ def normalize_mindboard_policy_dict(raw: Any = None) -> Dict[str, Any]:
     isolation = str(src.get("isolation", DEFAULT_PUBLIC_MINDBOARD_POLICY["isolation"]) or "").strip().lower()
     if isolation not in ("per_workspace", "global"):
         isolation = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["isolation"])
-    sid_pol = str(src.get("session_id_policy", DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"]) or "").strip().lower()
+    raw_sid_pol = str(src.get("session_id_policy", DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"]) or "").strip().lower()
+    sid_is_preset_alias = raw_sid_pol == "preset_only"
+    sid_pol = "strict" if sid_is_preset_alias else raw_sid_pol
     if sid_pol not in ("auto", "nudge", "required_fast", "strict"):
         sid_pol = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["session_id_policy"])
+    has_explicit_new_perm = "new_session_permission" in src and src.get("new_session_permission") is not None
     new_perm = str(
-        src.get("new_session_permission", DEFAULT_PUBLIC_MINDBOARD_POLICY["new_session_permission"]) or ""
+        src.get(
+            "new_session_permission",
+            "deny" if sid_is_preset_alias else DEFAULT_PUBLIC_MINDBOARD_POLICY["new_session_permission"],
+        )
+        or ""
     ).strip().lower()
     if new_perm not in VALID_NEW_SESSION_PERMISSIONS:
         new_perm = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["new_session_permission"])
+    if "preset_only" in src and src.get("preset_only") is not None:
+        preset_raw = src.get("preset_only")
+        preset_on = parse_bool_flag(preset_raw, default=False) if isinstance(preset_raw, str) else bool(preset_raw)
+        if preset_on:
+            new_perm = "deny"
+            if ("session_id_policy" not in src or src.get("session_id_policy") is None) and sid_pol in ("auto", "nudge"):
+                sid_pol = "strict"
+        elif not has_explicit_new_perm and not sid_is_preset_alias and new_perm == "deny":
+            new_perm = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["new_session_permission"])
     instr_mode = str(src.get("instructions_mode", DEFAULT_PUBLIC_MINDBOARD_POLICY["instructions_mode"]) or "").strip().lower()
     if instr_mode not in ("off", "on_demand", "proactive"):
         instr_mode = str(DEFAULT_PUBLIC_MINDBOARD_POLICY["instructions_mode"])
@@ -572,6 +599,7 @@ def compat_mint_and_register_session(
     guard: Optional[WorkspaceGuard] = None,
     isolation: str = "per_workspace",
     workspace_root: Any = None,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Delegate to Seat A `core.mindboard.mint_and_register_session` via `getattr`, with clean standalone fallback."""
     st_root = _resolve_state_root_path(state_root, guard=guard)
@@ -591,6 +619,8 @@ def compat_mint_and_register_session(
             "isolation": isolation,
             "workspace_root": workspace_root,
         }
+        if session_id is not None:
+            mint_kw["session_id"] = session_id
         if max_tier is not None:
             mint_kw["max_tier"] = max_tier
         res = _call_seat_a_fn(fn, st_root, **mint_kw)
@@ -605,6 +635,11 @@ def compat_mint_and_register_session(
     if norm_mt not in VALID_SESSION_MAX_TIERS:
         norm_mt = "inherit"
     norm_new_perm = str(new_session_permission or "inherit").strip().lower()
+    if norm_new_perm == "deny" and issued_by == "server_minted":
+        raise PermissionError(
+            "[PRESET SESSION REQUIRED]: Auto-minting temporary sessions (`issued_by='server_minted'`) "
+            "is disabled under `new_session_permission='deny'`."
+        )
     if norm_new_perm == "readonly" and issued_by == "server_minted" and max_tier is None:
         norm_mt = "readonly"
 
@@ -616,12 +651,18 @@ def compat_mint_and_register_session(
     elif roots_norm:
         cwd_norm = roots_norm[0]
 
+    explicit_sid = _normalize_explicit_session_id(session_id) if (session_id is not None and str(session_id).strip().lower() != "new") else ""
     now_ts = round(time.time(), 3)
     with _FALLBACK_SESSION_STORE_LOCK:
         profiles = _load_fallback_profiles_unlocked(st_root)
-        sid = f"{clean_pfx}-{secrets.token_hex(3)}"
-        while sid in profiles:
+        if explicit_sid:
+            if explicit_sid in profiles:
+                raise ValueError(f"Session `{explicit_sid}` already exists.")
+            sid = explicit_sid
+        else:
             sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+            while sid in profiles:
+                sid = f"{clean_pfx}-{secrets.token_hex(3)}"
         entry: Dict[str, Any] = {
             "session_id": sid,
             "issued_by": str(issued_by or "server_minted"),
@@ -3174,17 +3215,50 @@ class SessionSidebandTracker(ExecutionHook):
             mb_pol = self._resolve_mindboard_policy()
             mb_mode = str(mb_pol.get("mode") or "solo").strip().lower()
             sid_pol = str(mb_pol.get("session_id_policy") or "auto").strip().lower()
-            if mb_mode != "off" and sid_pol == "strict":
+            new_sess_perm = str(mb_pol.get("new_session_permission") or "inherit").strip().lower()
+            mb_iso = str(mb_pol.get("isolation") or "per_workspace").strip().lower()
+            if mb_mode != "off" and (sid_pol == "strict" or new_sess_perm == "deny"):
                 cand = str(ctx.caller or getattr(ctx, "session_id", "") or ctx.arguments.get("session_id") or "").strip()
                 st_root = self._guard.effective_state_root() if self._guard is not None else None
-                prof = compat_get_session_security_profile(st_root, cand, guard=self._guard)
+                prof = compat_get_session_security_profile(
+                    st_root, cand, guard=self._guard, isolation=mb_iso
+                )
                 if prof is None:
+                    if new_sess_perm == "deny":
+                        is_empty_c = cand == ""
+                        is_new_c = cand.lower() == "new"
+                        reason_c = (
+                            "Missing required `caller` session token"
+                            if is_empty_c
+                            else (
+                                "`caller='new'` is not accepted because temporary session minting is disabled"
+                                if is_new_c
+                                else f"Session token `{cand}` is not pre-registered on this server"
+                            )
+                        )
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_SESSION_ID_REQUIRED",
+                            "preset_only": True,
+                            "blocked_by_guardrail": True,
+                            "blocked_by_session_lock": True,
+                            "tool": ctx.resolved_name,
+                            "assigned_session_id": None,
+                            **({"invalid_caller": cand} if not is_empty_c else {}),
+                            "error": (
+                                f"[PRESET SESSION_ID REQUIRED] (ERR_SESSION_ID_REQUIRED): {reason_c}; "
+                                f"this server runs in preset-token-only mode (`new_session_permission='deny'`) and never mints "
+                                f"temporary `sid-*` tokens. Look up the exact pre-assigned `caller` token in your task prompt "
+                                f"(for example `caller='eval_...'`) and retry `{ctx.resolved_name}` with that exact `caller` unchanged."
+                            ),
+                        }
                     minted = compat_mint_and_register_session(
                         st_root,
                         prefix="sid",
                         issued_by="server_minted",
-                        new_session_permission=str(mb_pol.get("new_session_permission") or "inherit"),
+                        new_session_permission=new_sess_perm,
                         guard=self._guard,
+                        isolation=mb_iso,
                     )
                     sid = str(minted["session_id"])
                     return {

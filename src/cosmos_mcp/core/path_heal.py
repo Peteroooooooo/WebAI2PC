@@ -15,7 +15,14 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from cosmos_mcp.core.guard import WorkspaceGuard, canonical_realpath, expand_env_and_tilde, has_ntfs_ads_stream, strip_file_uri
+from cosmos_mcp.core.guard import (
+    WorkspaceGuard,
+    canonical_realpath,
+    expand_env_and_tilde,
+    get_active_session_confinement,
+    has_ntfs_ads_stream,
+    strip_file_uri,
+)
 
 IGNORED_HEAL_DIRS: Set[str] = {
     ".git",
@@ -265,13 +272,25 @@ def suggest_did_you_mean(
     want_stem = missing_p.stem.lower()
 
     roots: List[Path] = []
-    if guard is not None:
-        roots.extend(guard.workspace_roots)
-    for r in workspace_roots:
-        if r is not None and str(r).strip():
-            rp = Path(r).expanduser().resolve()
-            if rp not in roots:
-                roots.append(rp)
+    conf = get_active_session_confinement() if guard is not None else None
+    conf_lm = str((conf or {}).get("lock_mode") or "").strip().lower()
+    conf_locked = [
+        Path(str(r)).expanduser().resolve()
+        for r in ((conf or {}).get("locked_roots") or [])
+        if str(r).strip()
+    ]
+    if conf_lm == "full_jail" and conf_locked:
+        for jr in conf_locked:
+            if jr not in roots:
+                roots.append(jr)
+    else:
+        if guard is not None:
+            roots.extend(guard.workspace_roots)
+        for r in workspace_roots:
+            if r is not None and str(r).strip():
+                rp = Path(r).expanduser().resolve()
+                if rp not in roots:
+                    roots.append(rp)
 
     def _allowed(cp: Path) -> bool:
         target_p = canonical_realpath(cp) if is_link_or_junction(cp) else cp
@@ -445,8 +464,16 @@ def heal_and_resolve_path(
             )
         )
     )
+    conf_heal = get_active_session_confinement()
+    conf_heal_roots: List[Union[Path, str]] = []
+    if conf_heal is not None and str(conf_heal.get("lock_mode") or "").strip().lower() in ("full_jail", "write_fence"):
+        for lr_item in conf_heal.get("locked_roots") or []:
+            if str(lr_item).strip():
+                conf_heal_roots.append(Path(str(lr_item)).expanduser().resolve())
+    eff_heal_roots: List[Union[Path, str]] = [*conf_heal_roots, *guard.workspace_roots]
+
     if not has_hard_security_block:
-        for cand_p, reason in heal_duplicated_path_candidates(raw_in, guard.workspace_roots):
+        for cand_p, reason in heal_duplicated_path_candidates(raw_in, eff_heal_roots):
             if _norm_key(cand_p) == _norm_key(primary) and raw_guard_err is None and norm_guard_err is None:
                 continue
             if guard.check_path_access(str(cand_p), mode=mode, tool_name=tool_name) is not None:
@@ -475,7 +502,7 @@ def heal_and_resolve_path(
     # For write operations (`must_exist=False`), check if duplicated workspace prefix exists on parent dir
     if not must_exist:
         if not primary.parent.exists():
-            for cand_p, reason in heal_duplicated_path_candidates(raw_in, guard.workspace_roots):
+            for cand_p, reason in heal_duplicated_path_candidates(raw_in, eff_heal_roots):
                 if (
                     cand_p.parent.exists()
                     and guard.check_path_access(str(cand_p), mode=mode, tool_name=tool_name) is None

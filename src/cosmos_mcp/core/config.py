@@ -138,7 +138,7 @@ def resolve_env_project_rules_mode() -> Optional[str]:
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
 MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "required_fast", "strict")
-MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly", "deny")
 SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
 SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
 MINDBOARD_INSTRUCTIONS_MODES: Tuple[str, ...] = ("off", "on_demand", "proactive")
@@ -206,6 +206,15 @@ def _normalize_mindboard_dict_fields(
             elif strict:
                 raise ValueError(f"Invalid mindboard_policy.mode=`{raw_m}` (expected {MINDBOARD_MODES}).")
 
+    raw_sid_alias = raw_policy.get("session_id_policy")
+    sid_is_preset_alias = (
+        isinstance(raw_sid_alias, str) and raw_sid_alias.strip().lower() == "preset_only"
+    )
+    if sid_is_preset_alias:
+        out["session_id_policy"] = "strict"
+        if "new_session_permission" not in raw_policy or raw_policy["new_session_permission"] is None:
+            out["new_session_permission"] = "deny"
+
     enum_specs: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         ("isolation", MINDBOARD_ISOLATION_MODES),
         ("session_id_policy", MINDBOARD_SESSION_ID_POLICIES),
@@ -215,6 +224,8 @@ def _normalize_mindboard_dict_fields(
         ("scope_guard", MINDBOARD_SCOPE_GUARDS),
     )
     for field_name, allowed_vals in enum_specs:
+        if field_name == "session_id_policy" and sid_is_preset_alias:
+            continue
         if field_name in raw_policy and raw_policy[field_name] is not None:
             raw_v = raw_policy[field_name]
             if isinstance(raw_v, bool):
@@ -226,6 +237,19 @@ def _normalize_mindboard_dict_fields(
                 out[field_name] = v_str
             elif strict:
                 raise ValueError(f"Invalid mindboard_policy.{field_name}=`{raw_v}` (expected {allowed_vals}).")
+
+    if "preset_only" in raw_policy and raw_policy["preset_only"] is not None:
+        preset_flag = parse_bool_flag(raw_policy["preset_only"], default=False)
+        if preset_flag:
+            out["new_session_permission"] = "deny"
+            if ("session_id_policy" not in raw_policy or raw_policy["session_id_policy"] is None) and out.get("session_id_policy") in ("auto", "nudge"):
+                out["session_id_policy"] = "strict"
+        elif (
+            ("new_session_permission" not in raw_policy or raw_policy["new_session_permission"] is None)
+            and not sid_is_preset_alias
+            and out.get("new_session_permission") == "deny"
+        ):
+            out["new_session_permission"] = "inherit"
 
     if "readonly_allow_post" in raw_policy and raw_policy["readonly_allow_post"] is not None:
         out["readonly_allow_post"] = parse_bool_flag(raw_policy["readonly_allow_post"], default=True)

@@ -58,7 +58,7 @@ MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
 SESSION_ID_POLICIES: Tuple[str, ...] = ("auto", "nudge", "required_fast", "strict")
 MINDBOARD_SESSION_ID_POLICIES: Tuple[str, ...] = SESSION_ID_POLICIES
-MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly")
+MINDBOARD_NEW_SESSION_PERMISSIONS: Tuple[str, ...] = ("inherit", "readonly", "deny")
 SESSION_LOCK_MODES: Tuple[str, ...] = ("unlocked", "write_fence", "full_jail")
 SESSION_MAX_TIERS: Tuple[str, ...] = ("inherit", "readonly")
 SESSION_ISSUED_BY_MODES: Tuple[str, ...] = ("server_minted", "human_preset", "auto")
@@ -2097,6 +2097,11 @@ class _InMemoryMindboardFallback:
             new_session_permission=new_session_permission,
         )
         assert clean_lm is not None and clean_ib is not None and clean_nsp is not None
+        if clean_ib == "server_minted" and clean_nsp == "deny":
+            raise SessionPolicyError(
+                "[PRESET SESSION REQUIRED]: Auto-minting temporary sessions (`issued_by='server_minted'`) "
+                "is disabled under `new_session_permission='deny'`."
+            )
         if clean_ib == "server_minted" and clean_nsp == "readonly" and max_tier is _DEFAULT_MAX_TIER:
             eff_mt = "readonly"
         else:
@@ -2421,6 +2426,11 @@ def mint_and_register_session(
         new_session_permission=new_session_permission,
     )
     assert clean_lm is not None and clean_ib is not None and clean_nsp is not None
+    if clean_ib == "server_minted" and clean_nsp == "deny":
+        raise SessionPolicyError(
+            "[PRESET SESSION REQUIRED]: Auto-minting temporary sessions (`issued_by='server_minted'`) "
+            "is disabled under `new_session_permission='deny'`."
+        )
     if clean_ib == "server_minted" and clean_nsp == "readonly" and max_tier is _DEFAULT_MAX_TIER:
         eff_max_tier = "readonly"
     else:
