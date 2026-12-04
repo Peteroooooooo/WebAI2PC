@@ -38,9 +38,23 @@ DEFAULT_SYSTEM_OVERHEAD_TOKENS = 10000
 DEFAULT_MCP_SCHEMA_TOKENS = 4200
 CACHE_MIN_TOKENS = 1024
 CACHE_TTL_SEC = 300
+MAX_CONTEXT_TOKENS = 1000000
+DEFAULT_SESSION_IDLE_RESET_SEC = 1800
+PARALLEL_BURST_WINDOW_SEC = 4.0
 
 _DB_LOCK = threading.RLock()
 _INITIALIZED_DBS: set = set()
+_DATA_URI_B64_RE = re.compile(r"data:(?:image|audio|video|application/pdf)[^;\"'\s]*;base64,[A-Za-z0-9+/=]{128,}")
+_RAW_B64_BLOB_RE = re.compile(r'"[A-Za-z0-9+/=]{1500,}"')
+_MEDIA_B64_KEYS = frozenset({
+    "image_base64",
+    "base64_png",
+    "png_base64",
+    "b64_data",
+    "screenshot_base64",
+    "audio_base64",
+    "pdf_base64",
+})
 
 _TOKEN_SEGMENT_RE = re.compile(
     r"(https?://[^\s<>\"{}|\\^`\[\]]+)"
@@ -124,27 +138,83 @@ def estimate_tokens(text: Any) -> int:
     return max(1, int(round(tokens)))
 
 
+def _strip_media_blobs(obj: Any) -> Tuple[Any, int]:
+    """Recursively replace MCP ImageContent/Audio/Resource & base64 blobs with placeholders.
+
+    Returns `(sanitized_obj, media_block_count)` so binary/base64 payloads are billed at
+    fixed multimodal token cost (~258 tokens/image) instead of being tokenized as raw text.
+    """
+    if isinstance(obj, list):
+        out_list = []
+        media_cnt = 0
+        for item in obj:
+            san, cnt = _strip_media_blobs(item)
+            out_list.append(san)
+            media_cnt += cnt
+        return out_list, media_cnt
+    if isinstance(obj, dict):
+        btype = str(obj.get("type") or "").strip().lower()
+        if btype in ("image", "audio") and isinstance(obj.get("data"), str) and len(obj["data"]) > 128:
+            san = dict(obj)
+            san["data"] = "<media>"
+            return san, 1
+        if btype == "resource" and isinstance(obj.get("resource"), dict):
+            res = obj["resource"]
+            if isinstance(res.get("blob"), str) and len(res["blob"]) > 128:
+                san = dict(obj)
+                san_res = dict(res)
+                san_res["blob"] = "<media>"
+                san["resource"] = san_res
+                return san, 1
+        out_dict = {}
+        media_cnt = 0
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _MEDIA_B64_KEYS and isinstance(v, str) and len(v) > 128:
+                out_dict[k] = "<media>"
+                media_cnt += 1
+            elif kl in ("content_blocks", "images") and isinstance(v, list):
+                san_v, cnt = _strip_media_blobs(v)
+                out_dict[k] = san_v
+                media_cnt += max(cnt, len(v)) if cnt == 0 and any(isinstance(x, (str, dict)) for x in v) else cnt
+            else:
+                san_v, cnt = _strip_media_blobs(v)
+                out_dict[k] = san_v
+                media_cnt += cnt
+        return out_dict, media_cnt
+    if isinstance(obj, str):
+        if len(obj) > 256 and "base64," in obj:
+            cleaned, n = _DATA_URI_B64_RE.subn("<media>", obj)
+            if n > 0:
+                return cleaned, n
+        return obj, 0
+    return obj, 0
+
+
 def estimate_payload_size_and_tokens(payload: Any) -> Tuple[int, int]:
     """Estimate UTF-8 byte length and token count for an MCP argument/result object."""
     if payload is None:
         return 0, 0
     if isinstance(payload, str):
         raw_bytes = len(payload.encode("utf-8", errors="ignore"))
-        return raw_bytes, estimate_tokens(payload)
+        cleaned, media_cnt = _strip_media_blobs(payload)
+        if len(cleaned) > 1500:
+            cleaned, extra_n = _RAW_B64_BLOB_RE.subn('"<media>"', cleaned)
+            media_cnt += extra_n
+        return raw_bytes, estimate_tokens(cleaned) + media_cnt * 258
     try:
-        extra_media_tokens = 0
-        if isinstance(payload, dict):
-            if payload.get("image_base64") or payload.get("base64_png"):
-                extra_media_tokens += 258
-            blocks = payload.get("content_blocks") or payload.get("images")
-            if isinstance(blocks, list):
-                extra_media_tokens += len(blocks) * 258
-        serialized = json.dumps(payload, ensure_ascii=False, default=str)
-        raw_bytes = len(serialized.encode("utf-8", errors="ignore"))
-        if extra_media_tokens > 0 and raw_bytes > 40000:
-            cleaned = re.sub(r'"[A-Za-z0-9+/=]{2000,}"', '"<media>"', serialized)
-            return raw_bytes, estimate_tokens(cleaned) + extra_media_tokens
-        return raw_bytes, estimate_tokens(serialized) + extra_media_tokens
+        serialized_raw = json.dumps(payload, ensure_ascii=False, default=str)
+        raw_bytes = len(serialized_raw.encode("utf-8", errors="ignore"))
+        sanitized, media_cnt = _strip_media_blobs(payload)
+        serialized = (
+            json.dumps(sanitized, ensure_ascii=False, default=str)
+            if media_cnt > 0
+            else serialized_raw
+        )
+        if len(serialized) > 1500:
+            serialized, extra_n = _RAW_B64_BLOB_RE.subn('"<media>"', serialized)
+            media_cnt += extra_n
+        return raw_bytes, estimate_tokens(serialized) + media_cnt * 258
     except Exception:
         s = str(payload)
         return len(s.encode("utf-8", errors="ignore")), estimate_tokens(s)
@@ -260,7 +330,13 @@ def _open_usage_db(state_root: Path) -> sqlite3.Connection:
                 result_tokens INTEGER NOT NULL DEFAULT 0,
                 is_error INTEGER NOT NULL DEFAULT 0,
                 duration_ms REAL NOT NULL DEFAULT 0,
-                ingested_turn_id TEXT NOT NULL DEFAULT ''
+                ingested_turn_id TEXT NOT NULL DEFAULT '',
+                step_input_tokens INTEGER NOT NULL DEFAULT 0,
+                step_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                step_output_tokens INTEGER NOT NULL DEFAULT 0,
+                step_cost_usd TEXT NOT NULL DEFAULT '0',
+                cc_request_id TEXT NOT NULL DEFAULT '',
+                cc_switch_synced INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_mcp_tool_calls_ts ON mcp_tool_calls(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_mcp_tool_calls_session ON mcp_tool_calls(session_key, ts DESC);
@@ -320,6 +396,12 @@ def _open_usage_db(state_root: Path) -> sqlite3.Connection:
             "ALTER TABLE task_sessions ADD COLUMN account_label TEXT NOT NULL DEFAULT 'MCP Local'",
             "ALTER TABLE task_sessions ADD COLUMN error_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE task_sessions ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN step_input_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN step_cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN step_output_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN step_cost_usd TEXT NOT NULL DEFAULT '0'",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN cc_request_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN cc_switch_synced INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 conn.execute(alter_sql)
@@ -516,6 +598,27 @@ def _sync_record_to_cc_switch(
         return False, pricing_model, _format_decimal(total_cost)
 
 
+def _delete_cc_switch_records(cc_db_path: Path, request_ids: List[str]) -> int:
+    """Remove provisional per-call rows from CC Switch when consolidated into a full browser turn."""
+    ids = [str(x).strip() for x in request_ids if str(x or "").strip()]
+    if not ids or not cc_db_path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(str(cc_db_path), timeout=10.0)
+        conn.execute("PRAGMA busy_timeout = 10000")
+        placeholders = ",".join("?" for _ in ids)
+        cur = conn.execute(
+            f"DELETE FROM proxy_request_logs WHERE provider_type = 'gemini_web' AND request_id IN ({placeholders})",
+            ids,
+        )
+        deleted = cur.rowcount or 0
+        conn.commit()
+        conn.close()
+        return deleted
+    except Exception:
+        return 0
+
+
 def record_mcp_call(
     state_root: Path,
     *,
@@ -528,7 +631,7 @@ def record_mcp_call(
     is_error: bool = False,
     duration_ms: float = 0.0,
 ) -> None:
-    """Record a single MCP tool execution into local SQLite. Best-effort, never raises."""
+    """Record a single MCP tool execution into local SQLite and real-time sync to CC Switch."""
     try:
         now = time.time()
         session_key = _normalize_session_key(session_hint or caller)
@@ -539,17 +642,91 @@ def record_mcp_call(
         sys_overhead = int(settings.get("system_overhead_tokens") or DEFAULT_SYSTEM_OVERHEAD_TOKENS)
         schema_overhead = int(settings.get("mcp_schema_tokens") or DEFAULT_MCP_SCHEMA_TOKENS)
         cc_db = Path(str(settings.get("cc_switch_db_path") or _default_cc_switch_db_path()))
+        cc_req_id = f"webai2pc-call:{uuid.uuid4().hex[:16]}"
+        step_out = max(1, arg_tokens)
+        err_inc = 1 if is_error else 0
 
         with _DB_LOCK:
             conn = _open_usage_db(state_root)
             try:
+                row = conn.execute(
+                    "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
+                ).fetchone()
+                model_used = str(row["model"] or default_model) if row is not None else default_model
+
+                if row is None:
+                    step_uncached_in = sys_overhead + schema_overhead + result_tokens
+                    step_cache_read = 0
+                    new_ctx = min(MAX_CONTEXT_TOKENS, step_uncached_in + arg_tokens)
+                    turn_inc = 1
+                else:
+                    prev_ctx = min(MAX_CONTEXT_TOKENS, int(row["cumulative_context_tokens"] or 0))
+                    prev_ts = float(row["updated_at"] or 0.0)
+                    dt = max(0.0, now - prev_ts)
+
+                    # Reset anonymous mcp:default context after long idle gaps so separate chats don't snowball
+                    if session_key == "mcp:default" and dt > DEFAULT_SESSION_IDLE_RESET_SEC:
+                        prev_ctx = 0
+
+                    if prev_ctx == 0:
+                        step_cache_read = 0
+                        step_uncached_in = sys_overhead + schema_overhead + result_tokens
+                        new_ctx = min(MAX_CONTEXT_TOKENS, step_uncached_in + arg_tokens)
+                        turn_inc = 1
+                    elif dt <= PARALLEL_BURST_WINDOW_SEC:
+                        # Parallel tool call inside the same LLM turn: do not re-bill prefix cache
+                        step_cache_read = 0
+                        step_uncached_in = max(1, result_tokens)
+                        new_ctx = min(MAX_CONTEXT_TOKENS, prev_ctx + result_tokens + arg_tokens)
+                        turn_inc = 0
+                    elif dt <= CACHE_TTL_SEC and prev_ctx >= CACHE_MIN_TOKENS:
+                        step_cache_read = prev_ctx
+                        step_uncached_in = max(1, result_tokens)
+                        new_ctx = min(MAX_CONTEXT_TOKENS, prev_ctx + result_tokens + arg_tokens)
+                        turn_inc = 1
+                    else:
+                        step_cache_read = 0
+                        step_uncached_in = max(1, prev_ctx + result_tokens)
+                        new_ctx = min(MAX_CONTEXT_TOKENS, prev_ctx + result_tokens + arg_tokens)
+                        turn_inc = 1
+
+                pricing_model, _, _, _, step_cost = _compute_cost_usd(
+                    cc_db, model_used, settings, step_uncached_in, step_out, step_cache_read
+                )
+                step_cost_str = _format_decimal(step_cost)
+
+                # Real-time write-through to CC Switch ("跑一条写一条")
+                synced = False
+                if settings.get("cc_switch_sync_enabled") and cc_db.exists():
+                    synced, synced_pm, synced_cost = _sync_record_to_cc_switch(
+                        cc_db,
+                        request_id=cc_req_id,
+                        model=model_used,
+                        request_model=f"webai2pc-mcp/{str(base_name or tool_name or 'tool')[:48]}",
+                        session_id=session_key,
+                        input_tokens=step_uncached_in,
+                        output_tokens=step_out,
+                        cache_read_tokens=step_cache_read,
+                        latency_ms=int(round(duration_ms or 0)),
+                        first_token_ms=None,
+                        status_code=500 if is_error else 200,
+                        created_at=int(now),
+                        settings=settings,
+                    )
+                    if synced_pm:
+                        pricing_model = synced_pm
+                    if synced:
+                        step_cost_str = synced_cost
+
                 conn.execute(
                     """
                     INSERT INTO mcp_tool_calls (
                         ts, session_key, caller, tool_name, base_name,
                         arg_bytes, arg_tokens, result_bytes, result_tokens,
-                        is_error, duration_ms, ingested_turn_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                        is_error, duration_ms, ingested_turn_id,
+                        step_input_tokens, step_cache_read_tokens, step_output_tokens,
+                        step_cost_usd, cc_request_id, cc_switch_synced
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         now,
@@ -561,22 +738,18 @@ def record_mcp_call(
                         arg_tokens,
                         result_bytes,
                         result_tokens,
-                        1 if is_error else 0,
+                        err_inc,
                         float(duration_ms or 0.0),
+                        step_uncached_in,
+                        step_cache_read,
+                        step_out,
+                        step_cost_str,
+                        cc_req_id,
+                        1 if synced else 0,
                     ),
                 )
 
-                row = conn.execute(
-                    "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
-                ).fetchone()
-                err_inc = 1 if is_error else 0
                 if row is None:
-                    base_in = sys_overhead + schema_overhead + result_tokens
-                    cache_read = 0
-                    new_ctx = base_in + arg_tokens
-                    pricing_model, _, _, _, total_cost = _compute_cost_usd(
-                        cc_db, default_model, settings, base_in, max(1, arg_tokens), cache_read
-                    )
                     conn.execute(
                         """
                         INSERT INTO task_sessions (
@@ -585,45 +758,35 @@ def record_mcp_call(
                             input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
                             mcp_arg_tokens, mcp_result_tokens, cumulative_context_tokens,
                             total_cost_usd, latency_ms, first_token_ms, cc_switch_synced, updated_at
-                        ) VALUES (?, 'MCP Local', 'mcp_only', ?, ?, 1, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, 0, ?)
+                        ) VALUES (?, 'MCP Local', 'mcp_only', ?, ?, 1, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, ?, ?)
                         """,
                         (
                             session_key,
-                            default_model,
+                            model_used,
                             pricing_model,
                             err_inc,
-                            base_in,
-                            cache_read,
-                            max(1, arg_tokens),
+                            step_uncached_in,
+                            step_cache_read,
+                            step_out,
                             arg_tokens,
                             result_tokens,
                             new_ctx,
-                            _format_decimal(total_cost),
+                            step_cost_str,
                             int(round(duration_ms or 0)),
+                            1 if synced else 0,
                             now,
                         ),
                     )
                 else:
-                    prev_ctx = int(row["cumulative_context_tokens"] or 0)
-                    prev_ts = float(row["updated_at"] or 0.0)
-                    if (now - prev_ts) <= CACHE_TTL_SEC and prev_ctx >= CACHE_MIN_TOKENS:
-                        step_cache_read = prev_ctx
-                        step_uncached_in = max(1, result_tokens)
-                    else:
-                        step_cache_read = 0
-                        step_uncached_in = max(1, prev_ctx + result_tokens)
-                    new_ctx = prev_ctx + result_tokens + arg_tokens
                     tot_in = int(row["input_tokens"] or 0) + step_uncached_in
                     tot_cr = int(row["cache_read_tokens"] or 0) + step_cache_read
-                    tot_out = int(row["output_tokens"] or 0) + max(1, arg_tokens)
-                    model_used = str(row["model"] or default_model)
-                    pricing_model, _, _, _, total_cost = _compute_cost_usd(
-                        cc_db, model_used, settings, tot_in, tot_out, tot_cr
-                    )
+                    tot_out = int(row["output_tokens"] or 0) + step_out
+                    tot_cost = _parse_decimal(row["total_cost_usd"]) + _parse_decimal(step_cost_str)
                     conn.execute(
                         """
                         UPDATE task_sessions
-                        SET mcp_call_count = mcp_call_count + 1,
+                        SET turn_count = turn_count + ?,
+                            mcp_call_count = mcp_call_count + 1,
                             error_count = error_count + ?,
                             input_tokens = ?,
                             cache_read_tokens = ?,
@@ -634,10 +797,12 @@ def record_mcp_call(
                             pricing_model = ?,
                             total_cost_usd = ?,
                             latency_ms = latency_ms + ?,
+                            cc_switch_synced = MAX(cc_switch_synced, ?),
                             updated_at = ?
                         WHERE session_key = ?
                         """,
                         (
+                            turn_inc,
                             err_inc,
                             tot_in,
                             tot_cr,
@@ -646,8 +811,9 @@ def record_mcp_call(
                             result_tokens,
                             new_ctx,
                             pricing_model,
-                            _format_decimal(total_cost),
+                            _format_decimal(tot_cost),
                             int(round(duration_ms or 0)),
+                            1 if synced else 0,
                             now,
                             session_key,
                         ),
@@ -695,13 +861,15 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
         try:
             mcp_rows = conn.execute(
                 """
-                SELECT id, ts, arg_tokens, result_tokens, tool_name, is_error
+                SELECT id, ts, arg_tokens, result_tokens, tool_name, is_error,
+                       cc_request_id, cc_switch_synced
                 FROM mcp_tool_calls
                 WHERE ingested_turn_id = ''
                   AND ts >= ? AND ts <= ?
+                  AND (session_key = ? OR session_key = 'mcp:default')
                 ORDER BY ts ASC
                 """,
-                (turn_start - 3.0, turn_end + 3.0),
+                (turn_start - 3.0, turn_end + 3.0, session_key),
             ).fetchall()
 
             prev_row = conn.execute(
@@ -710,7 +878,7 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
             # If prev_row is only a provisional 'mcp_only' placeholder for the same session,
             # its MCP calls are being merged into this browser turn right now — replace rather than double-count.
             is_provisional_mcp = bool(prev_row is not None and str(prev_row["source"] or "") == "mcp_only")
-            prev_ctx = 0 if (prev_row is None or is_provisional_mcp) else int(prev_row["cumulative_context_tokens"] or 0)
+            prev_ctx = 0 if (prev_row is None or is_provisional_mcp) else min(MAX_CONTEXT_TOKENS, int(prev_row["cumulative_context_tokens"] or 0))
             prev_ts = 0.0 if (prev_row is None or is_provisional_mcp) else float(prev_row["updated_at"] or 0.0)
 
             running_ctx = prev_ctx if prev_ctx > 0 else (sys_overhead + schema_overhead)
@@ -723,29 +891,38 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                 turn_uncached_in += fresh_user
             else:
                 turn_uncached_in += running_ctx + fresh_user
-            running_ctx += fresh_user
+            running_ctx = min(MAX_CONTEXT_TOKENS, running_ctx + fresh_user)
 
             mcp_arg_sum = 0
             mcp_res_sum = 0
             mcp_err_sum = 0
             mcp_ids: List[int] = []
+            provisional_cc_ids: List[str] = []
+            last_mcp_ts: Optional[float] = None
             for r in mcp_rows:
                 mcp_ids.append(int(r["id"]))
+                if int(r["cc_switch_synced"] or 0) and str(r["cc_request_id"] or "").strip():
+                    provisional_cc_ids.append(str(r["cc_request_id"]).strip())
                 a_tok = int(r["arg_tokens"] or 0)
                 r_tok = int(r["result_tokens"] or 0)
+                r_ts = float(r["ts"] or 0.0)
                 mcp_arg_sum += a_tok
                 mcp_res_sum += r_tok
                 if int(r["is_error"] or 0):
                     mcp_err_sum += 1
-                if running_ctx >= CACHE_MIN_TOKENS:
+                is_burst = last_mcp_ts is not None and (r_ts - last_mcp_ts) <= PARALLEL_BURST_WINDOW_SEC
+                if is_burst:
+                    turn_uncached_in += max(1, r_tok)
+                elif running_ctx >= CACHE_MIN_TOKENS:
                     turn_cache_read += running_ctx
                     turn_uncached_in += max(1, r_tok)
                 else:
                     turn_uncached_in += running_ctx + max(1, r_tok)
-                running_ctx += a_tok + r_tok
+                running_ctx = min(MAX_CONTEXT_TOKENS, running_ctx + a_tok + r_tok)
+                last_mcp_ts = r_ts
 
             turn_output = max(1, visible_output_tokens + thought_tokens + mcp_arg_sum)
-            running_ctx += visible_output_tokens
+            running_ctx = min(MAX_CONTEXT_TOKENS, running_ctx + visible_output_tokens)
 
             gen_ms = max(200, latency_ms - (first_token_ms or 0))
             tps = round(turn_output / (gen_ms / 1000.0), 1) if latency_ms > 0 else 0.0
@@ -764,6 +941,9 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
             turn_cost_str = _format_decimal(turn_cost)
 
             if settings.get("cc_switch_sync_enabled"):
+                # Replace provisional per-call CC Switch rows with the consolidated full turn row
+                if provisional_cc_ids:
+                    _delete_cc_switch_records(cc_db, provisional_cc_ids)
                 synced, synced_pm, synced_cost = _sync_record_to_cc_switch(
                     cc_db,
                     request_id=turn_id,
@@ -972,49 +1152,68 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
 
 
 def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
-    """Flush pure-MCP sessions (when no browser script is installed) into CC Switch SQLite."""
+    """Flush any unsynced per-call MCP records (and legacy sessions) into CC Switch SQLite."""
     settings = get_usage_settings(state_root)
     cc_db = Path(str(settings.get("cc_switch_db_path") or _default_cc_switch_db_path()))
     if not cc_db.exists():
         return {"ok": False, "synced_count": 0, "error": f"未找到 CC Switch 数据库：{cc_db}"}
 
     synced_count = 0
+    default_model = str(settings.get("default_model") or DEFAULT_MODEL)
     with _DB_LOCK:
         conn = _open_usage_db(state_root)
         try:
-            rows = conn.execute(
+            sess_models = {
+                str(r["session_key"]): str(r["model"] or default_model)
+                for r in conn.execute("SELECT session_key, model FROM task_sessions").fetchall()
+            }
+            call_rows = conn.execute(
                 """
-                SELECT * FROM task_sessions
-                WHERE cc_switch_synced = 0 AND (input_tokens > 0 OR output_tokens > 0)
-                ORDER BY updated_at DESC
-                LIMIT 50
+                SELECT id, ts, session_key, tool_name, base_name,
+                       arg_tokens, result_tokens, is_error, duration_ms,
+                       step_input_tokens, step_cache_read_tokens, step_output_tokens,
+                       cc_request_id
+                FROM mcp_tool_calls
+                WHERE cc_switch_synced = 0 AND ingested_turn_id = ''
+                ORDER BY ts ASC
+                LIMIT 500
                 """
             ).fetchall()
-            for row in rows:
+            touched_sessions: set = set()
+            for row in call_rows:
                 sid = str(row["session_key"])
-                model = str(row["model"] or settings.get("default_model") or DEFAULT_MODEL)
-                req_id = f"webai2pc-mcp:{sid}:{int(row['updated_at'] or time.time())}"
-                ok, pm, cost_s = _sync_record_to_cc_switch(
+                model = sess_models.get(sid, default_model)
+                req_id = str(row["cc_request_id"] or "").strip() or f"webai2pc-call:{row['id']}:{int(row['ts'] or time.time())}"
+                in_tok = int(row["step_input_tokens"] or 0) or max(1, int(row["result_tokens"] or 0))
+                cr_tok = int(row["step_cache_read_tokens"] or 0)
+                out_tok = int(row["step_output_tokens"] or 0) or max(1, int(row["arg_tokens"] or 0))
+                ok, _pm, cost_s = _sync_record_to_cc_switch(
                     cc_db,
                     request_id=req_id,
                     model=model,
-                    request_model=f"webai2pc-mcp/{model}",
+                    request_model=f"webai2pc-mcp/{str(row['base_name'] or row['tool_name'] or 'tool')[:48]}",
                     session_id=sid,
-                    input_tokens=int(row["input_tokens"] or 0),
-                    output_tokens=int(row["output_tokens"] or 0),
-                    cache_read_tokens=int(row["cache_read_tokens"] or 0),
-                    latency_ms=int(row["latency_ms"] or 0),
-                    first_token_ms=row["first_token_ms"],
-                    status_code=200,
-                    created_at=int(row["updated_at"] or time.time()),
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cache_read_tokens=cr_tok,
+                    latency_ms=int(round(float(row["duration_ms"] or 0))),
+                    first_token_ms=None,
+                    status_code=500 if int(row["is_error"] or 0) else 200,
+                    created_at=int(row["ts"] or time.time()),
                     settings=settings,
                 )
                 if ok:
                     synced_count += 1
+                    touched_sessions.add(sid)
                     conn.execute(
-                        "UPDATE task_sessions SET cc_switch_synced = 1, pricing_model = ?, total_cost_usd = ? WHERE session_key = ?",
-                        (pm, cost_s, sid),
+                        "UPDATE mcp_tool_calls SET cc_switch_synced = 1, cc_request_id = ?, step_cost_usd = ? WHERE id = ?",
+                        (req_id, cost_s, int(row["id"])),
                     )
+            for sid in touched_sessions:
+                conn.execute(
+                    "UPDATE task_sessions SET cc_switch_synced = 1 WHERE session_key = ?",
+                    (sid,),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -1117,14 +1316,14 @@ def get_usage_overview(
             all_turns = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM task_turns WHERE ts >= ? ORDER BY ts DESC LIMIT 300",
+                    "SELECT * FROM task_turns WHERE ts >= ? ORDER BY ts DESC",
                     (cutoff,),
                 ).fetchall()
             ]
             all_calls = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM mcp_tool_calls WHERE ts >= ? ORDER BY ts DESC LIMIT 500",
+                    "SELECT * FROM mcp_tool_calls WHERE ts >= ? ORDER BY ts DESC",
                     (cutoff,),
                 ).fetchall()
             ]
@@ -1202,6 +1401,12 @@ def get_usage_overview(
         src = str(s_meta.get("source") or "mcp_only")
         is_err = bool(c.get("is_error"))
         if _match_item(acc, mod, src, is_err, f"{c.get('base_name','')} {c.get('session_key','')}"):
+            step_in = int(c.get("step_input_tokens") or 0) or int(c.get("result_tokens") or 0)
+            step_cr = int(c.get("step_cache_read_tokens") or 0)
+            step_out = int(c.get("step_output_tokens") or 0) or int(c.get("arg_tokens") or 0)
+            step_cost_s = str(c.get("step_cost_usd") or "")
+            if step_cost_s == "0":
+                step_cost_s = ""
             realtime_rows.append(
                 {
                     "kind": "mcp_call",
@@ -1211,29 +1416,58 @@ def get_usage_overview(
                     "model": mod,
                     "session_key": str(c.get("session_key") or ""),
                     "tool_or_step": str(c.get("base_name") or c.get("tool_name") or "-"),
-                    "input_tokens": int(c.get("result_tokens") or 0),
-                    "cache_read_tokens": 0,
-                    "output_tokens": int(c.get("arg_tokens") or 0),
+                    "input_tokens": step_in,
+                    "cache_read_tokens": step_cr,
+                    "output_tokens": step_out,
                     "reasoning_tokens": 0,
                     "latency_ms": int(round(float(c.get("duration_ms") or 0))),
                     "first_token_ms": None,
                     "tps": 0.0,
                     "is_error": is_err,
-                    "total_cost_usd": "",
-                    "cc_switch_synced": bool(c.get("ingested_turn_id")),
+                    "total_cost_usd": step_cost_s,
+                    "cc_switch_synced": bool(c.get("cc_switch_synced")) or bool(c.get("ingested_turn_id")),
+                    "_ingested": bool(c.get("ingested_turn_id")),
+                    "_arg_tokens": int(c.get("arg_tokens") or 0),
+                    "_result_tokens": int(c.get("result_tokens") or 0),
                 }
             )
     realtime_rows.sort(key=lambda x: x["ts"], reverse=True)
 
-    # Aggregate 8 CPA KPIs from real data
-    tot_in = sum(int(s.get("input_tokens") or 0) for s in filtered_sessions)
-    tot_cr = sum(int(s.get("cache_read_tokens") or 0) for s in filtered_sessions)
-    tot_out = sum(int(s.get("output_tokens") or 0) for s in filtered_sessions)
-    tot_reason = sum(int(s.get("reasoning_tokens") or 0) for s in filtered_sessions)
-    tot_mcp_calls = sum(int(s.get("mcp_call_count") or 0) for s in filtered_sessions)
-    tot_turns = sum(int(s.get("turn_count") or 0) for s in filtered_sessions)
-    tot_mcp_arg = sum(int(s.get("mcp_arg_tokens") or 0) for s in filtered_sessions)
-    tot_mcp_res = sum(int(s.get("mcp_result_tokens") or 0) for s in filtered_sessions)
+    # Aggregate exact CPA KPIs over the selected time range (turns + uningested MCP calls, no double-count)
+    tot_in = 0
+    tot_cr = 0
+    tot_out = 0
+    tot_reason = 0
+    tot_mcp_calls = 0
+    tot_turns = 0
+    tot_mcp_arg = 0
+    tot_mcp_res = 0
+    total_cost = Decimal("0")
+    today_cost = Decimal("0")
+
+    for r in realtime_rows:
+        if r["kind"] == "task_turn":
+            tot_turns += 1
+            tot_in += int(r["input_tokens"] or 0)
+            tot_cr += int(r["cache_read_tokens"] or 0)
+            tot_out += int(r["output_tokens"] or 0)
+            tot_reason += int(r["reasoning_tokens"] or 0)
+            c_dec = _parse_decimal(r["total_cost_usd"])
+            total_cost += c_dec
+            if r["ts"] >= day_start:
+                today_cost += c_dec
+        else:
+            tot_mcp_calls += 1
+            tot_mcp_arg += int(r.get("_arg_tokens") or 0)
+            tot_mcp_res += int(r.get("_result_tokens") or 0)
+            if not r.get("_ingested"):
+                tot_in += int(r["input_tokens"] or 0)
+                tot_cr += int(r["cache_read_tokens"] or 0)
+                tot_out += int(r["output_tokens"] or 0)
+                c_dec = _parse_decimal(r["total_cost_usd"])
+                total_cost += c_dec
+                if r["ts"] >= day_start:
+                    today_cost += c_dec
 
     # Exact success/failed counts across real MCP calls + Task turns
     total_events = len(realtime_rows)
@@ -1249,14 +1483,6 @@ def get_usage_overview(
     input_share_pct = round((total_input_incl_cache / total_tokens) * 100.0, 1) if total_tokens > 0 else 0.0
     output_share_pct = round((tot_out / total_tokens) * 100.0, 1) if total_tokens > 0 else 0.0
     cache_hit_rate = round((tot_cr / total_input_incl_cache) * 100.0, 1) if total_input_incl_cache > 0 else 0.0
-
-    total_cost = Decimal("0")
-    today_cost = Decimal("0")
-    for s in filtered_sessions:
-        c = _parse_decimal(s.get("total_cost_usd"))
-        total_cost += c
-        if float(s.get("updated_at") or 0) >= day_start:
-            today_cost += c
 
     # Aggregate Accounts tab (like CPA Accounts view)
     acc_buckets: Dict[str, Dict[str, Any]] = {}
@@ -1408,7 +1634,10 @@ def get_usage_overview(
         },
         "accounts": accounts_list,
         "top_tools": top_tools[:20],
-        "realtime": realtime_rows[:limit_calls],
+        "realtime": [
+            {k: v for k, v in r.items() if not k.startswith("_")}
+            for r in realtime_rows[:limit_calls]
+        ],
         "sessions": filtered_sessions[:limit_sessions],
     }
 

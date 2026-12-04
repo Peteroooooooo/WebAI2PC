@@ -78,6 +78,15 @@ def test_token_estimator_and_multimodal() -> None:
     # Base64 image blob should be counted as ~258 image tokens rather than 15k text tokens
     assert 200 <= t < 1500
 
+    # MCP ImageContent list (pc_cua_window / pc_read_file / pc_browser_use format)
+    mcp_img_blocks = [
+        {"type": "text", "text": '{"ok": true, "width": 1280, "height": 720}'},
+        {"type": "image", "data": "A" * 400000, "mimeType": "image/png"},
+    ]
+    b2, t2 = estimate_payload_size_and_tokens(mcp_img_blocks)
+    assert b2 > 400000
+    assert 258 <= t2 < 600
+
 
 def test_mcp_recording_browser_ingest_and_cc_switch_sync(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
@@ -156,7 +165,7 @@ def test_mcp_recording_browser_ingest_and_cc_switch_sync(tmp_path: Path) -> None
     assert ov["cc_switch"]["exists"] is True
     assert "gemini-3.1-pro-preview" in ov["cc_switch"]["gemini_models"]
 
-    # Verify pure-MCP sync flush works when browser script isn't used
+    # Verify pure-MCP real-time write-through to CC Switch ("跑一条写一条")
     record_mcp_call(
         state_root,
         tool_name="pc_run_python",
@@ -167,6 +176,26 @@ def test_mcp_recording_browser_ingest_and_cc_switch_sync(tmp_path: Path) -> None
         result={"ok": True, "stdout": "1"},
         duration_ms=15.0,
     )
+    conn = sqlite3.connect(str(cc_db))
+    rt_rows = conn.execute(
+        "SELECT request_id, session_id FROM proxy_request_logs WHERE session_id = 'gemini-web:mobile_only_01'"
+    ).fetchall()
+    conn.close()
+    assert len(rt_rows) == 1
+    assert rt_rows[0][0].startswith("webai2pc-call:")
+
+    # Verify manual sync flushes calls recorded while sync was disabled
+    save_usage_settings(state_root, {"cc_switch_sync_enabled": False})
+    record_mcp_call(
+        state_root,
+        tool_name="pc_run_python",
+        base_name="run_python",
+        caller="mobile_task",
+        session_hint="c_mobile_only_02",
+        args={"code": "print(2)"},
+        result={"ok": True, "stdout": "2"},
+        duration_ms=12.0,
+    )
     flush_res = sync_unsynced_mcp_sessions_to_cc_switch(state_root)
     assert flush_res["ok"] is True
     assert flush_res["synced_count"] >= 1
@@ -174,6 +203,70 @@ def test_mcp_recording_browser_ingest_and_cc_switch_sync(tmp_path: Path) -> None
     clear_usage_history(state_root)
     ov_after = get_usage_overview(state_root)
     assert ov_after["summary"]["mcp_call_count"] == 0
+
+
+def test_parallel_burst_no_cache_double_bill_and_window_isolation(tmp_path: Path) -> None:
+    state_root = tmp_path / "state_iso"
+    cc_db = tmp_path / "cc-switch-iso.db"
+    _create_mock_cc_switch_db(cc_db)
+    save_usage_settings(
+        state_root,
+        {
+            "cc_switch_sync_enabled": True,
+            "cc_switch_db_path": str(cc_db),
+            "neon_pricing_target": "gemini-3.1-pro-preview",
+        },
+    )
+    t0 = time.time()
+    # Two rapid parallel calls in session A -> 2nd call within burst window should NOT re-charge prev_ctx
+    record_mcp_call(
+        state_root,
+        tool_name="pc_read_file",
+        base_name="read_file",
+        session_hint="c_win_a",
+        args={"path": "a.py"},
+        result={"ok": True, "content": "x" * 2000},
+        duration_ms=10.0,
+    )
+    record_mcp_call(
+        state_root,
+        tool_name="pc_read_file",
+        base_name="read_file",
+        session_hint="c_win_a",
+        args={"path": "b.py"},
+        result={"ok": True, "content": "y" * 2000},
+        duration_ms=10.0,
+    )
+    # Concurrent call in session B
+    record_mcp_call(
+        state_root,
+        tool_name="pc_search_code",
+        base_name="search_code",
+        session_hint="c_win_b",
+        args={"pattern": "foo"},
+        result={"ok": True, "matches": ["b.py:1"]},
+        duration_ms=10.0,
+    )
+
+    ov = get_usage_overview(state_root)
+    win_a_calls = [r for r in ov["realtime"] if r["session_key"] == "gemini-web:win_a"]
+    assert len(win_a_calls) == 2
+    assert all(r["cache_read_tokens"] == 0 for r in win_a_calls)
+
+    # Browser turn for window A must NOT steal window B's MCP call
+    ing_a = ingest_browser_turn(
+        state_root,
+        {
+            "session_id": "gemini-web:win_a",
+            "model": "gemini-4-neon",
+            "prompt_tokens": 50,
+            "visible_output_tokens": 100,
+            "latency_ms": 2000,
+            "turn_started_at": t0 - 1.0,
+            "turn_completed_at": time.time() + 1.0,
+        },
+    )
+    assert ing_a["mcp_calls_merged"] == 2
 
 
 def test_generated_ferdium_and_tampermonkey_scripts() -> None:
