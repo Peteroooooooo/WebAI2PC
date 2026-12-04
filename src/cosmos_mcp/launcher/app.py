@@ -2333,7 +2333,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     }
     uv_params = inspect.signature(uvicorn.Config.__init__).parameters
     if "timeout_keep_alive" in uv_params:
-        uv_kw["timeout_keep_alive"] = 1
+        uv_kw["timeout_keep_alive"] = 30
     if "timeout_graceful_shutdown" in uv_params:
         uv_kw["timeout_graceful_shutdown"] = 2
     uv_cfg = uvicorn.Config(asgi_app, **uv_kw)
