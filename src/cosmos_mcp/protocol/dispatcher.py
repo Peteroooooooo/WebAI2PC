@@ -41,6 +41,7 @@ from cosmos_mcp.core.contracts import (
 from cosmos_mcp.core.fs_tx import check_office_or_os_file_lock
 from cosmos_mcp.core.guard import expand_env_and_tilde, redact_sensitive_output, strip_file_uri
 from cosmos_mcp.core.path_heal import heal_and_resolve_path, is_link_or_junction
+from cosmos_mcp.core.usage_tracker import record_mcp_call
 from cosmos_mcp.protocol.ergonomics import (
     apply_dynamic_session_id_schema,
     apply_fallback_session_cwd_anchor,
@@ -2835,4 +2836,18 @@ class KernelDispatcher:
                 target_path=resolved_audit_target,
             )
         )
+        try:
+            record_mcp_call(
+                st_root,
+                tool_name=resolved_name,
+                base_name=base_name,
+                caller=caller,
+                session_hint=str(norm_args.get("session_id") or caller or ""),
+                args=norm_args,
+                result=result,
+                is_error=is_error,
+                duration_ms=dur_ms,
+            )
+        except Exception:
+            pass
         return result, is_error

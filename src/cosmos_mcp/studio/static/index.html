@@ -923,6 +923,10 @@
                 <span>技能管理</span>
                 <span class="tab-count-pill" id="tab-badge-skills">0</span>
               </button>
+              <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-cat="usage">
+                <span>用量与 Token</span>
+                <span class="tab-count-pill" id="tab-badge-usage">0</span>
+              </button>
               <button type="button" class="settings-nav-btn" role="tab" aria-selected="false" data-settings-cat="appearance">
                 <span>外观与图标</span>
               </button>
@@ -2074,6 +2078,213 @@
                 <p class="settings-pane-desc">切换浅深模式、4 套主题风格包、4 套 IP 图标与转向姿态，偏好保存在本地浏览器。</p>
               </div>
               <div data-appearance-switcher data-appearance-inline="1" id="settings-appearance-mount"></div>
+            </section>
+
+            <!-- Category 6: 用量与 Token 统计 (CPA 风格看板) -->
+            <section class="settings-pane" id="settings-pane-usage" role="tabpanel">
+              <div class="settings-pane-head settings-pane-head-flex" style="margin-bottom:10px;">
+                <div style="min-width:0;flex:1 1 240px;">
+                  <h2 class="settings-pane-title">用量与 Token 统计</h2>
+                  <p class="settings-pane-desc">仅展示可实测与可推算的真实指标（MCP 载荷 + Ferdium/浏览器 Task 采集），不填充假数据；支持同步写入 CC Switch。</p>
+                </div>
+                <div class="ws-actions" style="flex-wrap:wrap;">
+                  <button type="button" class="btn btn-sm" id="usage-export-btn">导出 JSON</button>
+                  <button type="button" class="btn btn-tonal btn-sm" id="usage-sync-cc-btn">同步 CC Switch</button>
+                  <button type="button" class="btn btn-sm" id="usage-clear-btn">清空记录</button>
+                </div>
+              </div>
+
+              <!-- CPA Top Filter & Range Bar -->
+              <div class="card" style="padding:10px 12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
+                  <div class="rules-mode-seg" id="usage-range-group" role="radiogroup" aria-label="时间范围" style="flex-wrap:nowrap;">
+                    <button type="button" class="rules-mode-seg-btn" data-usage-range="today">Today</button>
+                    <button type="button" class="rules-mode-seg-btn" data-usage-range="7d">7d</button>
+                    <button type="button" class="rules-mode-seg-btn" data-usage-range="14d">14d</button>
+                    <button type="button" class="rules-mode-seg-btn" data-usage-range="30d">30d</button>
+                    <button type="button" class="rules-mode-seg-btn active" data-usage-range="all">All</button>
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1 1 260px;justify-content:flex-end;">
+                    <input type="search" id="usage-search-input" class="flex-input" placeholder="搜索账号、模型、工具或会话..." style="min-width:180px;max-width:260px;height:32px;">
+                    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;white-space:nowrap;">
+                      <input type="checkbox" id="chk-usage-auto-refresh"> Auto 5s
+                    </label>
+                    <button type="button" class="btn btn-sm" id="usage-refresh-btn">刷新</button>
+                  </div>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                  <select id="usage-filter-account" class="flex-input" style="max-width:210px;height:30px;font-size:12px;"><option value="">全部账号 (Accounts)</option></select>
+                  <select id="usage-filter-model" class="flex-input" style="max-width:180px;height:30px;font-size:12px;"><option value="">全部模型 (Models)</option></select>
+                  <select id="usage-filter-source" class="flex-input" style="max-width:160px;height:30px;font-size:12px;">
+                    <option value="">全部来源 (Source)</option>
+                    <option value="ferdium_task">Ferdium Task</option>
+                    <option value="gemini_task">Chrome Task</option>
+                    <option value="mcp_only">MCP Local</option>
+                  </select>
+                  <select id="usage-filter-status" class="flex-input" style="max-width:140px;height:30px;font-size:12px;">
+                    <option value="">全部状态</option>
+                    <option value="success">Success</option>
+                    <option value="failed">Failed</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- 8 CPA KPI Cards (2x4 Grid) -->
+              <div class="settings-group" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:14px;">
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Calls 总调用</div>
+                  <div id="usage-kpi-calls" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
+                  <div id="usage-kpi-calls-sub" class="item-meta" style="margin-top:2px;">0 accounts · 0 MCP</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Success 成功率</div>
+                  <div id="usage-kpi-success" style="font-size:20px;font-weight:700;margin-top:4px;color:#16a34a;">100%</div>
+                  <div id="usage-kpi-success-sub" class="item-meta" style="margin-top:2px;">平均耗时 0 ms</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Failed 失败数</div>
+                  <div id="usage-kpi-failed" style="font-size:20px;font-weight:700;margin-top:4px;color:#dc2626;">0</div>
+                  <div id="usage-kpi-failed-sub" class="item-meta" style="margin-top:2px;">0 sessions</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Cost 等价 API 折算</div>
+                  <div id="usage-kpi-cost" style="font-size:20px;font-weight:700;margin-top:4px;">$0</div>
+                  <div id="usage-kpi-cost-sub" class="item-meta" style="margin-top:2px;">今日 $0</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Tokens 总计</div>
+                  <div id="usage-kpi-tokens" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
+                  <div id="usage-kpi-tokens-sub" class="item-meta" style="margin-top:2px;">Reasoning —</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Input 新增输入</div>
+                  <div id="usage-kpi-input" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
+                  <div id="usage-kpi-input-sub" class="item-meta" style="margin-top:2px;">of token mix 0%</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Output 输出</div>
+                  <div id="usage-kpi-output" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
+                  <div id="usage-kpi-output-sub" class="item-meta" style="margin-top:2px;">of token mix 0%</div>
+                </div>
+                <div class="card" style="padding:12px 14px;margin:0;">
+                  <div class="item-meta">Cached 缓存命中</div>
+                  <div id="usage-kpi-cached" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
+                  <div id="usage-kpi-cached-sub" class="item-meta" style="margin-top:2px;">Hit rate 0%</div>
+                </div>
+              </div>
+
+              <!-- CPA 3-Tab Data View: Accounts | Tools | Realtime -->
+              <div class="card" style="padding:12px;margin-bottom:14px;">
+                <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px;">
+                  <div class="rules-mode-seg" id="usage-view-tabs" role="tablist">
+                    <button type="button" class="rules-mode-seg-btn active" data-usage-tab="accounts">Accounts <span id="usage-tab-cnt-accounts">0</span></button>
+                    <button type="button" class="rules-mode-seg-btn" data-usage-tab="tools">Tools <span id="usage-tab-cnt-tools">0</span></button>
+                    <button type="button" class="rules-mode-seg-btn" data-usage-tab="realtime">Realtime <span id="usage-tab-cnt-realtime">0</span></button>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;">
+                      <input type="checkbox" id="chk-usage-mask-email" checked> 邮箱打码
+                    </label>
+                  </div>
+                </div>
+
+                <div id="usage-panel-accounts" style="overflow-x:auto;">
+                  <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+                    <thead>
+                      <tr style="text-align:left;border-bottom:1px solid var(--border);">
+                        <th style="padding:6px 8px;">ACCOUNT / SOURCE</th>
+                        <th style="padding:6px 8px;">MODEL</th>
+                        <th style="padding:6px 8px;">RECENT STATUS</th>
+                        <th style="padding:6px 8px;">SUCCESS RATE</th>
+                        <th style="padding:6px 8px;">CALLS</th>
+                        <th style="padding:6px 8px;">TOKENS (IN+C / OUT)</th>
+                        <th style="padding:6px 8px;">TPS / TTFT</th>
+                        <th style="padding:6px 8px;">COST</th>
+                      </tr>
+                    </thead>
+                    <tbody id="usage-accounts-body">
+                      <tr><td colspan="8" style="padding:10px 8px;opacity:0.7;">暂无账号记录</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div id="usage-panel-tools" style="display:none;overflow-x:auto;">
+                  <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+                    <thead>
+                      <tr style="text-align:left;border-bottom:1px solid var(--border);">
+                        <th style="padding:6px 8px;">MCP 工具名</th>
+                        <th style="padding:6px 8px;">调用次数</th>
+                        <th style="padding:6px 8px;">成功率</th>
+                        <th style="padding:6px 8px;">入参估算</th>
+                        <th style="padding:6px 8px;">返回载荷估算</th>
+                        <th style="padding:6px 8px;">平均耗时</th>
+                      </tr>
+                    </thead>
+                    <tbody id="usage-top-tools-body">
+                      <tr><td colspan="6" style="padding:10px 8px;opacity:0.7;">暂无 MCP 工具记录</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div id="usage-panel-realtime" style="display:none;overflow-x:auto;">
+                  <table style="width:100%;border-collapse:collapse;font-size:12.5px;">
+                    <thead>
+                      <tr style="text-align:left;border-bottom:1px solid var(--border);">
+                        <th style="padding:6px 8px;">时间</th>
+                        <th style="padding:6px 8px;">ACCOUNT / SOURCE</th>
+                        <th style="padding:6px 8px;">MODEL / STEP</th>
+                        <th style="padding:6px 8px;">STATUS</th>
+                        <th style="padding:6px 8px;">TPS</th>
+                        <th style="padding:6px 8px;">TTFT / ELAPSED</th>
+                        <th style="padding:6px 8px;">TOKENS</th>
+                        <th style="padding:6px 8px;">COST</th>
+                      </tr>
+                    </thead>
+                    <tbody id="usage-realtime-body">
+                      <tr><td colspan="8" style="padding:10px 8px;opacity:0.7;">暂无实时流水</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Collapsible CC Switch & Script Config -->
+              <details class="wb-fold-item" open>
+                <summary class="wb-fold-summary" style="cursor:pointer;font-weight:600;padding:8px 4px;">CC Switch 同步与 Ferdium / Chrome 采集配置</summary>
+                <div class="settings-rows-list" style="margin-top:6px;">
+                  <div class="setting-row">
+                    <div class="setting-row-text">
+                      <div class="setting-row-title">自动同步写入 CC Switch 数据库</div>
+                      <div class="setting-row-sub" id="usage-cc-status-sub">检测中...</div>
+                    </div>
+                    <input type="checkbox" class="apple-switch" id="chk-usage-cc-sync">
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-row-text">
+                      <div class="setting-row-title">Gemini 4 Neon 折算定价模型</div>
+                      <div class="setting-row-sub">当 CC Switch 价目表无 gemini-4-neon 时，按此模型单价估算费用</div>
+                    </div>
+                    <div class="ws-actions">
+                      <select id="sel-usage-neon-pricing" class="flex-input" style="min-width:190px;max-width:240px;">
+                        <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
+                        <option value="gemini-4-argon">gemini-4-argon</option>
+                        <option value="gemini-4-carbon">gemini-4-carbon</option>
+                        <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                        <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="setting-row">
+                    <div class="setting-row-text">
+                      <div class="setting-row-title">Ferdium / 浏览器前端采集脚本</div>
+                      <div class="setting-row-sub">Ferdium 已自动写入 <code>recipes\google-gemini\user.js</code>；Chrome 装油猴后点右侧即可安装</div>
+                    </div>
+                    <div class="ws-actions">
+                      <a href="/api/studio/usage/ferdium-user.js" target="_blank" rel="noopener" class="btn btn-sm">下载 Ferdium user.js</a>
+                      <a href="/api/studio/usage/tracker.user.js" target="_blank" rel="noopener" class="btn btn-sm">打开油猴脚本</a>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </section>
           </div>
         </div>

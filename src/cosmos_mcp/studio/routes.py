@@ -43,6 +43,14 @@ except ImportError:
     RedirectResponse = Any  # type: ignore[assignment,misc]
     Response = Any  # type: ignore[assignment,misc]
 
+from cosmos_mcp.core.usage_tracker import (
+    build_task_tracker_script,
+    clear_usage_history,
+    get_usage_overview,
+    ingest_browser_turn,
+    save_usage_settings,
+    sync_unsynced_mcp_sessions_to_cc_switch,
+)
 from cosmos_mcp.core.config import (
     DEFAULT_PROJECT_RULES_MODE,
     DEFAULT_PUBLIC_GATEWAY_BASE,
@@ -9533,6 +9541,124 @@ def mount_standalone_status_ui(
             headers={"Cache-Control": "no-store"},
         )
 
+    def _usage_cors_headers() -> Dict[str, str]:
+        return {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Studio-Csrf",
+            "Access-Control-Allow-Private-Network": "true",
+            "Cache-Control": "no-store",
+        }
+
+    async def studio_usage_overview_ep(request: Request) -> Response:
+        err_resp, minted = _check_studio_auth(
+            request,
+            {
+                "csrf": request.headers.get("x-studio-csrf")
+                or request.headers.get("x-localpc-csrf")
+                or request.query_params.get("csrf")
+                or "",
+            },
+        )
+        if err_resp is not None:
+            return err_resp
+        policy.refresh()
+        doc = get_usage_overview(
+            policy.state_root,
+            range_key=str(request.query_params.get("range") or "all"),
+            query=str(request.query_params.get("q") or ""),
+            account_filter=str(request.query_params.get("account") or ""),
+            model_filter=str(request.query_params.get("model") or ""),
+            source_filter=str(request.query_params.get("source") or ""),
+            status_filter=str(request.query_params.get("status") or ""),
+        )
+        return _json_with_optional_cookie(doc, request, minted)
+
+    async def studio_usage_export_ep(request: Request) -> Response:
+        err_resp, _minted = _check_studio_auth(
+            request,
+            {
+                "csrf": request.headers.get("x-studio-csrf")
+                or request.headers.get("x-localpc-csrf")
+                or request.query_params.get("csrf")
+                or "",
+            },
+        )
+        if err_resp is not None:
+            return err_resp
+        policy.refresh()
+        doc = get_usage_overview(policy.state_root, range_key="all", limit_sessions=200, limit_calls=500)
+        raw = json.dumps(doc, ensure_ascii=False, indent=2)
+        return Response(
+            content=raw,
+            status_code=200,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Content-Disposition": 'attachment; filename="webai2pc-usage-export.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    async def studio_usage_settings_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        if data is None:
+            return JSONResponse({"ok": False, "error": "请求格式无效。"}, status_code=400, headers={"Cache-Control": "no-store"})
+        err_resp, minted = _check_studio_auth(request, data)
+        if err_resp is not None:
+            return err_resp
+        policy.refresh()
+        updated = save_usage_settings(policy.state_root, data)
+        doc = get_usage_overview(policy.state_root)
+        doc["settings"] = updated
+        return _json_with_optional_cookie(doc, request, minted)
+
+    async def studio_usage_sync_cc_switch_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        err_resp, minted = _check_studio_auth(request, data or {})
+        if err_resp is not None:
+            return err_resp
+        policy.refresh()
+        res = sync_unsynced_mcp_sessions_to_cc_switch(policy.state_root)
+        res["overview"] = get_usage_overview(policy.state_root)
+        return _json_with_optional_cookie(res, request, minted)
+
+    async def studio_usage_clear_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        err_resp, minted = _check_studio_auth(request, data or {})
+        if err_resp is not None:
+            return err_resp
+        policy.refresh()
+        clear_usage_history(policy.state_root)
+        return _json_with_optional_cookie(get_usage_overview(policy.state_root), request, minted)
+
+    async def studio_usage_ingest_ep(request: Request) -> Response:
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=_usage_cors_headers())
+        # Strictly local loopback only (public gateways already block /api/studio/*)
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host not in ("127.0.0.1", "::1", "localhost"):
+            return JSONResponse({"ok": False, "error": "Loopback only"}, status_code=403, headers=_usage_cors_headers())
+        try:
+            body_raw = await request.body()
+            payload = json.loads(body_raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return JSONResponse({"ok": False, "error": "JSON object expected"}, status_code=400, headers=_usage_cors_headers())
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400, headers=_usage_cors_headers())
+        policy.refresh()
+        result = ingest_browser_turn(policy.state_root, payload)
+        return JSONResponse(result, status_code=200, headers=_usage_cors_headers())
+
+    async def studio_usage_script_ep(request: Request) -> Response:
+        req_path = str(request.url.path or "")
+        for_ferdium = req_path.endswith("ferdium-user.js")
+        host_hdr = str(request.headers.get("host") or f"127.0.0.1:{listen_port}").strip()
+        origin = f"http://{host_hdr}"
+        js_text = build_task_tracker_script(studio_origin=origin, for_ferdium=for_ferdium)
+        hdrs = _usage_cors_headers()
+        hdrs["Content-Type"] = "application/javascript; charset=utf-8"
+        return Response(content=js_text, status_code=200, headers=hdrs)
+
     rebuilt_routes: List[Any] = [
         Route("/favicon.ico", endpoint=favicon_ep, methods=["GET"]),
         Route("/static/brand/{brand_file}", endpoint=static_brand_asset_ep, methods=["GET"]),
@@ -9565,6 +9691,14 @@ def mount_standalone_status_ui(
         Route("/api/studio/mindboard/overview", endpoint=studio_mindboard_overview_ep, methods=["GET"]),
         Route("/api/studio/mindboard/annotate", endpoint=studio_mindboard_annotate_ep, methods=["POST"]),
         Route("/api/studio/mindboard/session_lock", endpoint=studio_mindboard_session_lock_ep, methods=["POST"]),
+        Route("/api/studio/usage/overview", endpoint=studio_usage_overview_ep, methods=["GET"]),
+        Route("/api/studio/usage/export", endpoint=studio_usage_export_ep, methods=["GET"]),
+        Route("/api/studio/usage/settings", endpoint=studio_usage_settings_ep, methods=["POST"]),
+        Route("/api/studio/usage/sync-cc-switch", endpoint=studio_usage_sync_cc_switch_ep, methods=["POST"]),
+        Route("/api/studio/usage/clear", endpoint=studio_usage_clear_ep, methods=["POST"]),
+        Route("/api/studio/usage/ingest", endpoint=studio_usage_ingest_ep, methods=["POST", "OPTIONS"]),
+        Route("/api/studio/usage/ferdium-user.js", endpoint=studio_usage_script_ep, methods=["GET"]),
+        Route("/api/studio/usage/tracker.user.js", endpoint=studio_usage_script_ep, methods=["GET"]),
         Route("/api/studio/connection", endpoint=studio_connection_ep, methods=["POST"]),
         Route("/api/studio/connectivity-check", endpoint=studio_connectivity_check_ep, methods=["POST"]),
         Route("/api/studio/tasks", endpoint=studio_tasks_ep, methods=["GET", "POST"]),

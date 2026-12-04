@@ -1,0 +1,186 @@
+"""Unit tests for Task & MCP Token Usage Tracker, CC Switch WAL sync, and Ferdium user.js."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+
+from cosmos_mcp.core.usage_tracker import (
+    build_task_tracker_script,
+    clear_usage_history,
+    estimate_payload_size_and_tokens,
+    estimate_tokens,
+    get_usage_overview,
+    ingest_browser_turn,
+    record_mcp_call,
+    save_usage_settings,
+    sync_unsynced_mcp_sessions_to_cc_switch,
+)
+
+
+def _create_mock_cc_switch_db(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE model_pricing (
+            model_id TEXT PRIMARY KEY,
+            input_cost_per_million TEXT,
+            output_cost_per_million TEXT,
+            cache_read_cost_per_million TEXT,
+            cache_creation_cost_per_million TEXT
+        );
+        INSERT INTO model_pricing VALUES
+            ('gemini-3.1-pro-preview', '2.0', '12.0', '0.2', '0'),
+            ('gemini-4-argon', '2.5', '15.0', '0.25', '0');
+
+        CREATE TABLE proxy_request_logs (
+            request_id TEXT PRIMARY KEY,
+            provider_id TEXT,
+            app_type TEXT,
+            model TEXT,
+            request_model TEXT,
+            pricing_model TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_creation_tokens INTEGER,
+            input_token_semantics INTEGER,
+            input_cost_usd TEXT,
+            output_cost_usd TEXT,
+            cache_read_cost_usd TEXT,
+            cache_creation_cost_usd TEXT,
+            total_cost_usd TEXT,
+            latency_ms INTEGER,
+            first_token_ms INTEGER,
+            duration_ms INTEGER,
+            status_code INTEGER,
+            error_message TEXT,
+            session_id TEXT,
+            provider_type TEXT,
+            is_streaming INTEGER,
+            cost_multiplier TEXT,
+            created_at INTEGER,
+            data_source TEXT
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_token_estimator_and_multimodal() -> None:
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("123456") == 6
+    assert estimate_tokens("你好世界，测试中文分词估算") > 5
+    b, t = estimate_payload_size_and_tokens({"ok": True, "image_base64": "A" * 50000})
+    assert b > 50000
+    # Base64 image blob should be counted as ~258 image tokens rather than 15k text tokens
+    assert 200 <= t < 1500
+
+
+def test_mcp_recording_browser_ingest_and_cc_switch_sync(tmp_path: Path) -> None:
+    state_root = tmp_path / "state"
+    cc_db = tmp_path / "cc-switch.db"
+    _create_mock_cc_switch_db(cc_db)
+
+    save_usage_settings(
+        state_root,
+        {
+            "cc_switch_sync_enabled": True,
+            "cc_switch_db_path": str(cc_db),
+            "neon_pricing_target": "gemini-3.1-pro-preview",
+        },
+    )
+
+    t0 = time.time()
+    record_mcp_call(
+        state_root,
+        tool_name="pc_read_file",
+        base_name="read_file",
+        caller="agent",
+        session_hint="c_a9e0c622cacf9910",
+        args={"path": "src/main.py"},
+        result={"ok": True, "content": "def hello():\n    return 42\n" * 80},
+        is_error=False,
+        duration_ms=42.5,
+    )
+    record_mcp_call(
+        state_root,
+        tool_name="pc_search_code",
+        base_name="search_code",
+        caller="agent",
+        session_hint="c_a9e0c622cacf9910",
+        args={"pattern": "hello"},
+        result={"ok": True, "matches": ["src/main.py:1"] * 40},
+        is_error=False,
+        duration_ms=18.0,
+    )
+
+    ingested = ingest_browser_turn(
+        state_root,
+        {
+            "session_id": "gemini-web:a9e0c622cacf9910",
+            "model": "gemini-4-neon",
+            "source": "ferdium_task",
+            "prompt_tokens": 120,
+            "visible_output_tokens": 350,
+            "thought_tokens": 600,
+            "latency_ms": 8400,
+            "first_token_ms": 2100,
+            "turn_started_at": t0 - 1.0,
+            "turn_completed_at": time.time() + 1.0,
+        },
+    )
+    assert ingested["ok"] is True
+    assert ingested["mcp_calls_merged"] == 2
+    assert ingested["cc_switch_synced"] is True
+    assert ingested["pricing_model"] == "gemini-3.1-pro-preview"
+    assert ingested["cache_read_tokens"] > 0
+    assert float(ingested["total_cost_usd"]) > 0
+
+    # Verify row landed in CC Switch SQLite
+    conn = sqlite3.connect(str(cc_db))
+    rows = conn.execute("SELECT model, pricing_model, session_id, input_tokens, output_tokens, cache_read_tokens FROM proxy_request_logs").fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == "gemini-4-neon"
+    assert rows[0][1] == "gemini-3.1-pro-preview"
+    assert rows[0][2] == "gemini-web:a9e0c622cacf9910"
+
+    # Verify overview aggregation
+    ov = get_usage_overview(state_root)
+    assert ov["ok"] is True
+    assert ov["summary"]["mcp_call_count"] >= 2
+    assert len(ov["top_tools"]) == 2
+    assert ov["cc_switch"]["exists"] is True
+    assert "gemini-3.1-pro-preview" in ov["cc_switch"]["gemini_models"]
+
+    # Verify pure-MCP sync flush works when browser script isn't used
+    record_mcp_call(
+        state_root,
+        tool_name="pc_run_python",
+        base_name="run_python",
+        caller="mobile_task",
+        session_hint="c_mobile_only_01",
+        args={"code": "print(1)"},
+        result={"ok": True, "stdout": "1"},
+        duration_ms=15.0,
+    )
+    flush_res = sync_unsynced_mcp_sessions_to_cc_switch(state_root)
+    assert flush_res["ok"] is True
+    assert flush_res["synced_count"] >= 1
+
+    clear_usage_history(state_root)
+    ov_after = get_usage_overview(state_root)
+    assert ov_after["summary"]["mcp_call_count"] == 0
+
+
+def test_generated_ferdium_and_tampermonkey_scripts() -> None:
+    ferdium_js = build_task_tracker_script("http://127.0.0.1:8096", for_ferdium=True)
+    tm_js = build_task_tracker_script("http://127.0.0.1:8096", for_ferdium=False)
+    assert "module.exports = function" in ferdium_js
+    assert "processSession" in ferdium_js
+    assert "spark-thinking-steps" in ferdium_js
+    assert "// ==UserScript==" in tm_js
+    assert "http://127.0.0.1:8096/api/studio/usage/ingest" in tm_js

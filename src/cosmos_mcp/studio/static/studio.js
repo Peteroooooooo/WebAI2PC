@@ -4053,7 +4053,7 @@
   var currentSettingsCat = "gateways";
 
   function switchSettingsCategory(catName) {
-    var valid = ["gateways", "auth", "runtime", "tools", "skills", "appearance"];
+    var valid = ["gateways", "auth", "runtime", "tools", "skills", "usage", "appearance"];
     var target = valid.indexOf(catName) >= 0 ? catName : "gateways";
     currentSettingsCat = target;
     document.querySelectorAll(".settings-nav-btn").forEach(function (btn) {
@@ -4066,6 +4066,8 @@
     });
     if (target === "skills") {
       loadSkillTrashList();
+    } else if (target === "usage") {
+      loadUsageOverview();
     }
     try {
       if (window.location.hash !== "#settings/" + target) {
@@ -8606,11 +8608,327 @@
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-lang"] });
   }
 
+  var usageState = {
+    range: "all",
+    tab: "accounts",
+    autoTimer: null,
+    lastDoc: null
+  };
+
+  function _uEsc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtTok(n) {
+    var v = Number(n || 0);
+    if (v >= 1000000) return (v / 1000000).toFixed(2) + "M";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "k";
+    return String(Math.round(v));
+  }
+
+  function fmtMs(ms) {
+    if (ms == null || ms === "" || isNaN(Number(ms))) return "—";
+    var v = Number(ms);
+    if (v >= 1000) return (v / 1000).toFixed(1) + "s";
+    return Math.round(v) + "ms";
+  }
+
+  function maskAccountLabel(raw) {
+    var s = String(raw || "MCP Local");
+    var chk = $("chk-usage-mask-email");
+    if (!chk || !chk.checked) return s;
+    return s.replace(/([A-Za-z0-9._%+-]{2})[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, "$1***$2");
+  }
+
+  function fmtCost(v) {
+    var n = Number(v || 0);
+    if (!isFinite(n) || n === 0) return "$0";
+    if (n < 0.01) return "$" + n.toFixed(4);
+    return "$" + n.toFixed(2);
+  }
+
+  function renderStatusBars(arr) {
+    if (!Array.isArray(arr) || !arr.length) return '<span style="opacity:0.5;">—</span>';
+    return arr.map(function (ok) {
+      var col = ok ? "#22c55e" : "#ef4444";
+      return '<span style="display:inline-block;width:5px;height:14px;border-radius:2px;margin-right:2px;background:' + col + ';vertical-align:middle;"></span>';
+    }).join("");
+  }
+
+  function renderUsageOverview(doc) {
+    if (!doc || !doc.ok) return;
+    usageState.lastDoc = doc;
+    var sum = doc.summary || {};
+    var cfg = doc.settings || {};
+    var cc = doc.cc_switch || {};
+    var flt = doc.filters || {};
+
+    if ($("tab-badge-usage")) $("tab-badge-usage").textContent = String(sum.total_calls || sum.mcp_call_count || 0);
+    if ($("usage-kpi-calls")) $("usage-kpi-calls").textContent = String(sum.total_calls || 0);
+    if ($("usage-kpi-calls-sub")) $("usage-kpi-calls-sub").textContent = String(sum.account_count || 0) + " accounts · " + String(sum.mcp_call_count || 0) + " MCP";
+    if ($("usage-kpi-success")) $("usage-kpi-success").textContent = String(sum.success_rate != null ? sum.success_rate : 100) + "%";
+    if ($("usage-kpi-success-sub")) $("usage-kpi-success-sub").textContent = "平均耗时 " + fmtMs(sum.avg_latency_ms || 0);
+    if ($("usage-kpi-failed")) $("usage-kpi-failed").textContent = String(sum.failed_count || 0);
+    if ($("usage-kpi-failed-sub")) $("usage-kpi-failed-sub").textContent = String(sum.session_count || 0) + " sessions";
+    if ($("usage-kpi-cost")) $("usage-kpi-cost").textContent = fmtCost(sum.total_cost_usd);
+    if ($("usage-kpi-cost-sub")) $("usage-kpi-cost-sub").textContent = "今日 " + fmtCost(sum.today_cost_usd);
+    if ($("usage-kpi-tokens")) $("usage-kpi-tokens").textContent = fmtTok(sum.total_tokens);
+    if ($("usage-kpi-tokens-sub")) $("usage-kpi-tokens-sub").textContent = sum.reasoning_tokens > 0 ? ("Reasoning " + fmtTok(sum.reasoning_tokens)) : "Reasoning —（待前端采集）";
+    if ($("usage-kpi-input")) $("usage-kpi-input").textContent = fmtTok(sum.input_tokens);
+    if ($("usage-kpi-input-sub")) $("usage-kpi-input-sub").textContent = "of token mix " + String(sum.input_share_pct || 0) + "%";
+    if ($("usage-kpi-output")) $("usage-kpi-output").textContent = fmtTok(sum.output_tokens);
+    if ($("usage-kpi-output-sub")) $("usage-kpi-output-sub").textContent = "of token mix " + String(sum.output_share_pct || 0) + "%";
+    if ($("usage-kpi-cached")) $("usage-kpi-cached").textContent = fmtTok(sum.cache_read_tokens);
+    if ($("usage-kpi-cached-sub")) $("usage-kpi-cached-sub").textContent = "Hit rate " + String(sum.cache_hit_rate || 0) + "%";
+
+    // Sync filter dropdown options while preserving selected values
+    var accSel = $("usage-filter-account");
+    if (accSel && Array.isArray(flt.accounts)) {
+      var prevA = accSel.value;
+      accSel.innerHTML = '<option value="">全部账号 (Accounts)</option>';
+      flt.accounts.forEach(function (a) {
+        var o = document.createElement("option");
+        o.value = a;
+        o.textContent = maskAccountLabel(a);
+        accSel.appendChild(o);
+      });
+      accSel.value = prevA;
+    }
+    var modSel = $("usage-filter-model");
+    if (modSel && Array.isArray(flt.models)) {
+      var prevM = modSel.value;
+      modSel.innerHTML = '<option value="">全部模型 (Models)</option>';
+      flt.models.forEach(function (m) {
+        var o = document.createElement("option");
+        o.value = m;
+        o.textContent = m;
+        modSel.appendChild(o);
+      });
+      modSel.value = prevM;
+    }
+
+    if ($("chk-usage-cc-sync")) $("chk-usage-cc-sync").checked = Boolean(cfg.cc_switch_sync_enabled);
+    if ($("usage-cc-status-sub")) {
+      $("usage-cc-status-sub").textContent = cc.exists
+        ? ("已检测到 CC Switch 数据库（" + (cc.gemini_web_rows || 0) + " 条 gemini_web 记录）")
+        : ("未检测到本地 CC Switch 数据库：" + (cc.db_path || ""));
+    }
+    var sel = $("sel-usage-neon-pricing");
+    if (sel) {
+      var pm = cfg.model_pricing_map || {};
+      var curTarget = pm["gemini-4-neon"] || "gemini-3.1-pro-preview";
+      if (Array.isArray(cc.gemini_models) && cc.gemini_models.length > 0) {
+        sel.innerHTML = "";
+        cc.gemini_models.forEach(function (m) {
+          var opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          sel.appendChild(opt);
+        });
+      }
+      sel.value = curTarget;
+    }
+
+    var accounts = Array.isArray(doc.accounts) ? doc.accounts : [];
+    var tools = Array.isArray(doc.top_tools) ? doc.top_tools : [];
+    var realtime = Array.isArray(doc.realtime) ? doc.realtime : [];
+    if ($("usage-tab-cnt-accounts")) $("usage-tab-cnt-accounts").textContent = String(accounts.length);
+    if ($("usage-tab-cnt-tools")) $("usage-tab-cnt-tools").textContent = String(tools.length);
+    if ($("usage-tab-cnt-realtime")) $("usage-tab-cnt-realtime").textContent = String(realtime.length);
+
+    var accBody = $("usage-accounts-body");
+    if (accBody) {
+      if (!accounts.length) {
+        accBody.innerHTML = '<tr><td colspan="8" style="padding:10px 8px;opacity:0.7;">暂无账号记录</td></tr>';
+      } else {
+        accBody.innerHTML = accounts.map(function (a) {
+          var tpsStr = a.avg_tps != null ? (String(a.avg_tps) + " tok/s") : "—";
+          var ttftStr = a.avg_ttft_ms != null ? fmtMs(a.avg_ttft_ms) : "—";
+          return (
+            '<tr style="border-bottom:1px solid var(--border);">' +
+            '<td style="padding:7px 8px;"><div style="font-weight:600;">' + _uEsc(maskAccountLabel(a.account_label)) + '</div><div class="item-meta">' + _uEsc(a.source || "mcp_only") + " · " + String(a.session_count || 0) + " 会话</div></td>" +
+            '<td style="padding:7px 8px;font-family:monospace;">' + _uEsc(a.model || "-") + "</td>" +
+            '<td style="padding:7px 8px;white-space:nowrap;">' + renderStatusBars(a.recent_statuses) + "</td>" +
+            '<td style="padding:7px 8px;font-weight:600;color:' + (a.success_rate >= 90 ? "#16a34a" : "#d97706") + ';">' + String(a.success_rate || 0) + "%</td>" +
+            '<td style="padding:7px 8px;">' + String(a.calls || 0) + "</td>" +
+            '<td style="padding:7px 8px;">' + fmtTok(a.input_tokens) + "+" + fmtTok(a.cache_read_tokens) + "c / " + fmtTok(a.output_tokens) + "</td>" +
+            '<td style="padding:7px 8px;white-space:nowrap;">' + _uEsc(tpsStr) + " · " + _uEsc(ttftStr) + "</td>" +
+            '<td style="padding:7px 8px;font-weight:600;">' + fmtCost(a.total_cost_usd) + "</td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
+    }
+
+    var toolsBody = $("usage-top-tools-body");
+    if (toolsBody) {
+      if (!tools.length) {
+        toolsBody.innerHTML = '<tr><td colspan="6" style="padding:10px 8px;opacity:0.7;">暂无 MCP 工具记录</td></tr>';
+      } else {
+        toolsBody.innerHTML = tools.map(function (t) {
+          return (
+            '<tr style="border-bottom:1px solid var(--border);">' +
+            '<td style="padding:7px 8px;font-family:monospace;font-weight:600;">' + _uEsc(t.base_name || "-") + "</td>" +
+            '<td style="padding:7px 8px;">' + String(t.call_count || 0) + "</td>" +
+            '<td style="padding:7px 8px;color:' + (t.success_rate >= 90 ? "#16a34a" : "#d97706") + ';">' + String(t.success_rate != null ? t.success_rate : 100) + "%</td>" +
+            '<td style="padding:7px 8px;">' + fmtTok(t.sum_arg_tokens) + "</td>" +
+            '<td style="padding:7px 8px;font-weight:600;">' + fmtTok(t.sum_result_tokens) + "</td>" +
+            '<td style="padding:7px 8px;">' + fmtMs(t.avg_duration_ms) + "</td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
+    }
+
+    var rtBody = $("usage-realtime-body");
+    if (rtBody) {
+      if (!realtime.length) {
+        rtBody.innerHTML = '<tr><td colspan="8" style="padding:10px 8px;opacity:0.7;">暂无实时流水</td></tr>';
+      } else {
+        rtBody.innerHTML = realtime.map(function (r) {
+          var tsStr = r.ts ? new Date(r.ts * 1000).toLocaleTimeString() : "-";
+          var stHtml = r.is_error
+            ? '<span style="color:#dc2626;font-weight:600;">● Failed</span>'
+            : '<span style="color:#16a34a;font-weight:600;">● Success</span>';
+          var tokStr = r.kind === "task_turn"
+            ? (fmtTok(r.input_tokens) + "+" + fmtTok(r.cache_read_tokens) + "c / " + fmtTok(r.output_tokens))
+            : ("返回 " + fmtTok(r.input_tokens) + " / 入参 " + fmtTok(r.output_tokens));
+          return (
+            '<tr style="border-bottom:1px solid var(--border);">' +
+            '<td style="padding:6px 8px;white-space:nowrap;font-family:monospace;">' + _uEsc(tsStr) + "</td>" +
+            '<td style="padding:6px 8px;"><div>' + _uEsc(maskAccountLabel(r.account_label)) + '</div><div class="item-meta">' + _uEsc(r.source || "mcp_only") + "</div></td>" +
+            '<td style="padding:6px 8px;"><div style="font-family:monospace;">' + _uEsc(r.model || "-") + '</div><div class="item-meta">' + _uEsc(r.tool_or_step || "-") + "</div></td>" +
+            '<td style="padding:6px 8px;white-space:nowrap;">' + stHtml + "</td>" +
+            '<td style="padding:6px 8px;">' + (r.tps > 0 ? String(r.tps) : "—") + "</td>" +
+            '<td style="padding:6px 8px;white-space:nowrap;">' + fmtMs(r.first_token_ms) + " / " + fmtMs(r.latency_ms) + "</td>" +
+            '<td style="padding:6px 8px;white-space:nowrap;">' + _uEsc(tokStr) + "</td>" +
+            '<td style="padding:6px 8px;">' + (r.total_cost_usd ? fmtCost(r.total_cost_usd) : "—") + "</td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
+    }
+  }
+
+  function loadUsageOverview() {
+    var qs = new URLSearchParams();
+    qs.set("range", usageState.range || "all");
+    if ($("usage-search-input") && $("usage-search-input").value.trim()) qs.set("q", $("usage-search-input").value.trim());
+    if ($("usage-filter-account") && $("usage-filter-account").value) qs.set("account", $("usage-filter-account").value);
+    if ($("usage-filter-model") && $("usage-filter-model").value) qs.set("model", $("usage-filter-model").value);
+    if ($("usage-filter-source") && $("usage-filter-source").value) qs.set("source", $("usage-filter-source").value);
+    if ($("usage-filter-status") && $("usage-filter-status").value) qs.set("status", $("usage-filter-status").value);
+    return apiFetch("/api/studio/usage/overview?" + qs.toString(), { method: "GET" })
+      .then(function (doc) { renderUsageOverview(doc); })
+      .catch(function () {});
+  }
+
+  function switchUsageSubTab(tabName) {
+    usageState.tab = tabName;
+    document.querySelectorAll("[data-usage-tab]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-usage-tab") === tabName);
+    });
+    ["accounts", "tools", "realtime"].forEach(function (k) {
+      var el = $("usage-panel-" + k);
+      if (el) el.style.display = (k === tabName) ? "block" : "none";
+    });
+  }
+
+  function bindUsageEvents() {
+    document.querySelectorAll("[data-usage-range]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        usageState.range = btn.getAttribute("data-usage-range") || "all";
+        document.querySelectorAll("[data-usage-range]").forEach(function (b) {
+          b.classList.toggle("active", b === btn);
+        });
+        loadUsageOverview();
+      });
+    });
+    document.querySelectorAll("[data-usage-tab]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchUsageSubTab(btn.getAttribute("data-usage-tab") || "accounts");
+      });
+    });
+    ["usage-filter-account", "usage-filter-model", "usage-filter-source", "usage-filter-status"].forEach(function (id) {
+      if ($(id)) $(id).addEventListener("change", function () { loadUsageOverview(); });
+    });
+    if ($("usage-search-input")) {
+      $("usage-search-input").addEventListener("input", function () { loadUsageOverview(); });
+    }
+    if ($("chk-usage-mask-email")) {
+      $("chk-usage-mask-email").addEventListener("change", function () {
+        if (usageState.lastDoc) renderUsageOverview(usageState.lastDoc);
+      });
+    }
+    if ($("chk-usage-auto-refresh")) {
+      $("chk-usage-auto-refresh").addEventListener("change", function () {
+        if (usageState.autoTimer) { clearInterval(usageState.autoTimer); usageState.autoTimer = null; }
+        if ($("chk-usage-auto-refresh").checked) {
+          usageState.autoTimer = setInterval(function () {
+            if (currentSettingsCat === "usage") loadUsageOverview();
+          }, 5000);
+        }
+      });
+    }
+    if ($("usage-export-btn")) {
+      $("usage-export-btn").addEventListener("click", function () {
+        var csrf = encodeURIComponent((state && state.csrf_token) || "");
+        window.open("/api/studio/usage/export?csrf=" + csrf, "_blank");
+      });
+    }
+    var refreshBtn = $("usage-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", function () {
+        loadUsageOverview().then(function () { showToast("已刷新用量统计"); });
+      });
+    }
+    var syncBtn = $("usage-sync-cc-btn");
+    if (syncBtn) {
+      syncBtn.addEventListener("click", function () {
+        apiFetch("/api/studio/usage/sync-cc-switch", { method: "POST", body: {} })
+          .then(function (res) {
+            if (res && res.overview) renderUsageOverview(res.overview);
+            showToast(res && res.ok ? ("已同步 " + (res.synced_count || 0) + " 条会话到 CC Switch") : ((res && res.error) || "同步失败"), !(res && res.ok));
+          })
+          .catch(function () { showToast("同步 CC Switch 失败", true); });
+      });
+    }
+    var clearBtn = $("usage-clear-btn");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", function () {
+        apiFetch("/api/studio/usage/clear", { method: "POST", body: {} })
+          .then(function (doc) { renderUsageOverview(doc); showToast("已清空本地用量记录"); })
+          .catch(function () { showToast("清空失败", true); });
+      });
+    }
+    var ccChk = $("chk-usage-cc-sync");
+    if (ccChk) {
+      ccChk.addEventListener("change", function () {
+        apiFetch("/api/studio/usage/settings", { method: "POST", body: { cc_switch_sync_enabled: Boolean(ccChk.checked) } })
+          .then(function (doc) { renderUsageOverview(doc); showToast("已保存 CC Switch 同步设置"); })
+          .catch(function () { showToast("保存设置失败", true); });
+      });
+    }
+    var neonSel = $("sel-usage-neon-pricing");
+    if (neonSel) {
+      neonSel.addEventListener("change", function () {
+        apiFetch("/api/studio/usage/settings", { method: "POST", body: { neon_pricing_target: neonSel.value } })
+          .then(function (doc) { renderUsageOverview(doc); showToast("已更新 4 Neon 定价映射：" + neonSel.value); })
+          .catch(function () { showToast("更新定价映射失败", true); });
+      });
+    }
+  }
+
   function boot() {
     registerConnCheckI18n();
     bindConnCheckLangObserver();
     initTheme();
     bindOnboardingEvents();
+    bindUsageEvents();
     var bootEl = $("studio-boot-data");
     if (bootEl && bootEl.textContent) {
       try {
