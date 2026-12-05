@@ -1495,6 +1495,9 @@ class _StandaloneRuntimePolicy(LiveRuntimePolicy):
 
     def refresh(self, force: bool = False) -> Tuple[str, Dict[str, Any], str]:
         res = super().refresh(force=force)
+        cur_sig = getattr(self, "_last_cfg_sig", None)
+        if not force and cur_sig is not None and cur_sig == getattr(self, "_standalone_ann_sig", None):
+            return res
         if self.cfg_path is not None and self.cfg_path.is_file():
             try:
                 doc = json.loads(self.cfg_path.read_text(encoding="utf-8-sig"))
@@ -1508,6 +1511,7 @@ class _StandaloneRuntimePolicy(LiveRuntimePolicy):
                             self._annotation_mode = "seamless"
                             self._studio_ann_label = "compat"
                         self._sync_guard_extended_fields()
+                        self._standalone_ann_sig = cur_sig
             except Exception:
                 pass
         return res
@@ -2333,7 +2337,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     }
     uv_params = inspect.signature(uvicorn.Config.__init__).parameters
     if "timeout_keep_alive" in uv_params:
-        uv_kw["timeout_keep_alive"] = 30
+        uv_kw["timeout_keep_alive"] = 65
     if "timeout_graceful_shutdown" in uv_params:
         uv_kw["timeout_graceful_shutdown"] = 2
     uv_cfg = uvicorn.Config(asgi_app, **uv_kw)

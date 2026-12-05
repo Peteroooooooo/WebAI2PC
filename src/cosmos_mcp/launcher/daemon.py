@@ -2062,8 +2062,8 @@ class StandaloneSupervisorLoop:
         self._last_status_sig: Optional[str] = None
         self._last_status_write_mono: float = 0.0
         self._local_healthz_grace_sec: float = 30.0
-        self._local_healthz_interval_sec: float = 10.0
-        self._local_healthz_timeout_sec: float = 3.5
+        self._local_healthz_interval_sec: float = 15.0
+        self._local_healthz_timeout_sec: float = 5.0
         self._local_healthz_max_failures: int = 6
         init_reload_tok, _ = _read_worker_reload_signal(self.state_root, self.prefix)
         self._last_worker_reload_token: str = init_reload_tok

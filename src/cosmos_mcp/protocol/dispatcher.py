@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import inspect
 import json
@@ -54,6 +55,25 @@ from cosmos_mcp.protocol.ergonomics import (
     prepend_top_session_fields,
     resolve_effective_mindboard_policy,
 )
+
+
+_USAGE_TRACKER_POOL: Optional[ThreadPoolExecutor] = None
+_USAGE_TRACKER_POOL_LOCK = threading.Lock()
+
+
+def _submit_usage_record(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    """Run synchronous SQLite / CC Switch usage recording off the asyncio event loop in strict FIFO order."""
+    global _USAGE_TRACKER_POOL
+    try:
+        pool = _USAGE_TRACKER_POOL
+        if pool is None:
+            with _USAGE_TRACKER_POOL_LOCK:
+                if _USAGE_TRACKER_POOL is None:
+                    _USAGE_TRACKER_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cosmos-usage")
+                pool = _USAGE_TRACKER_POOL
+        pool.submit(fn, *args, **kwargs)
+    except Exception:
+        pass
 
 
 def _prepend_policy_notice_preserving_rules_top(payload: Dict[str, Any], notice: Any) -> Dict[str, Any]:
@@ -2809,7 +2829,8 @@ class KernelDispatcher:
 
         resolved_audit_target = self._resolve_audit_target_path(base_name, norm_args, result)
         if active_profile is not None:
-            compat_record_session_tool_activity(
+            await asyncio.to_thread(
+                compat_record_session_tool_activity,
                 st_root,
                 caller,
                 tool_name=resolved_name,
@@ -2836,18 +2857,16 @@ class KernelDispatcher:
                 target_path=resolved_audit_target,
             )
         )
-        try:
-            record_mcp_call(
-                st_root,
-                tool_name=resolved_name,
-                base_name=base_name,
-                caller=caller,
-                session_hint=str(norm_args.get("session_id") or caller or ""),
-                args=norm_args,
-                result=result,
-                is_error=is_error,
-                duration_ms=dur_ms,
-            )
-        except Exception:
-            pass
+        _submit_usage_record(
+            record_mcp_call,
+            st_root,
+            tool_name=resolved_name,
+            base_name=base_name,
+            caller=caller,
+            session_hint=str(norm_args.get("session_id") or caller or ""),
+            args=norm_args,
+            result=result,
+            is_error=is_error,
+            duration_ms=dur_ms,
+        )
         return result, is_error

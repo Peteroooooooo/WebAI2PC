@@ -2590,8 +2590,22 @@ class McpTransportEnvelopeASGI:
         self.sanitize_taint = sanitize_taint
         self.public_url_getter = public_url_getter
         self.preview_secret_getter = preview_secret_getter
+        self._client_meta_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
 
-    def _build_context(self, scope: Dict[str, Any]) -> RequestTransportContext:
+    async def _lookup_client_meta(self, client_id: str) -> Optional[Dict[str, Any]]:
+        if not client_id or self.store is None:
+            return None
+        now_m = time.monotonic()
+        cached = self._client_meta_cache.get(client_id)
+        if cached is not None and (now_m - cached[0]) < 30.0:
+            return cached[1]
+        c_doc = await asyncio.to_thread(self.store.get, "client", client_id)
+        if len(self._client_meta_cache) >= 256:
+            self._client_meta_cache.clear()
+        self._client_meta_cache[client_id] = (now_m, c_doc if isinstance(c_doc, dict) else None)
+        return c_doc if isinstance(c_doc, dict) else None
+
+    async def _build_context(self, scope: Dict[str, Any]) -> RequestTransportContext:
         req_ua = ""
         mcp_sid = ""
         auth_fp = ""
@@ -2642,7 +2656,7 @@ class McpTransportEnvelopeASGI:
             if client_id == "local_desktop_owner":
                 client_platform = "Local Desktop IDE"
             elif client_id and self.store is not None:
-                c_doc = self.store.get("client", client_id)
+                c_doc = await self._lookup_client_meta(client_id)
                 if isinstance(c_doc, dict):
                     c_name = str(c_doc.get("client_name") or "")
                     c_uris = c_doc.get("redirect_uris") or []
@@ -2748,6 +2762,25 @@ class McpTransportEnvelopeASGI:
             return
 
         method = str(scope.get("method") or "GET").upper()
+        if method == "GET" and bool(getattr(self.session_manager, "stateless", False)):
+            err_405 = (
+                b'{"error":"method_not_allowed",'
+                b'"error_description":"Stateless MCP endpoint does not offer a standalone GET SSE stream; use POST."}'
+            )
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 405,
+                    "headers": [
+                        (b"content-type", b"application/json; charset=utf-8"),
+                        (b"content-length", str(len(err_405)).encode("ascii")),
+                        (b"allow", b"POST, DELETE, OPTIONS"),
+                        (b"cache-control", b"no-store"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": err_405, "more_body": False})
+            return
         effective_receive = receive
         if method == "POST":
             req_chunks: List[bytes] = []
@@ -2809,7 +2842,7 @@ class McpTransportEnvelopeASGI:
             effective_receive = _replayed_receive
 
         self.policy.refresh()
-        ctx = self._build_context(scope)
+        ctx = await self._build_context(scope)
         wire_on = _is_wire_log_enabled(self.policy)
         req_wire_chunks: List[bytes] = []
         resp_wire_chunks: List[bytes] = []
@@ -3625,7 +3658,6 @@ def create_protocol_app(
             if is_loopback_origin:
                 cors_hdrs["Access-Control-Allow-Methods"] = "GET, OPTIONS"
             return Response(status_code=204, headers=cors_hdrs)
-        pol.refresh()
         if not is_strict_direct_loopback(request, port):
             return JSONResponse({"status": "ok"}, headers=cors_hdrs)
         return JSONResponse(

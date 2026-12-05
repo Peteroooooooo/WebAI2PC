@@ -1,6 +1,7 @@
 """SQLite WAL OAuth 2.1 DCR + PKCE S256 store/provider, dual-track refresh, and strong-auth remote policy control."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 from contextlib import contextmanager
@@ -4747,7 +4748,7 @@ class OAuthProvider:
         return minted
 
     async def load_access_token(self, token: str) -> Optional[AccessToken]:
-        record = self.store.get("access", token)
+        record = await asyncio.to_thread(self.store.get, "access", token)
         if not record:
             return None
         return AccessToken.model_validate({**record, "token": token})
