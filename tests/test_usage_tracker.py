@@ -277,3 +277,115 @@ def test_generated_ferdium_and_tampermonkey_scripts() -> None:
     assert "spark-thinking-steps" in ferdium_js
     assert "// ==UserScript==" in tm_js
     assert "http://127.0.0.1:8096/api/studio/usage/ingest" in tm_js
+
+
+def test_official_gemini4_and_chatgpt_dot_pricing_routing(tmp_path: Path) -> None:
+    state_root = tmp_path / "state_dot"
+    cc_db = tmp_path / "cc-switch-dot.db"
+    _create_mock_cc_switch_db(cc_db)
+    save_usage_settings(
+        state_root,
+        {
+            "cc_switch_sync_enabled": True,
+            "cc_switch_db_path": str(cc_db),
+        },
+    )
+
+    # 1. ChatGPT Dot caller auto-routes to chatgpt-dot session & gpt-6.2-astra official pricing ($8/$40/$0.40)
+    record_mcp_call(
+        state_root,
+        tool_name="pc_read_file",
+        base_name="read_file",
+        caller="ChatGPT Dot",
+        session_hint="",
+        args={"path": "src/main.rs"},
+        result={"ok": True, "content": "fn main() {}\n" * 50},
+        duration_ms=25.0,
+    )
+    # 2. Gemini default call uses gemini-4-neon official pricing ($3/$15/$0.15) via builtin fallback
+    record_mcp_call(
+        state_root,
+        tool_name="pc_find_files",
+        base_name="find_files",
+        caller="agent",
+        session_hint="c_gem4_01",
+        args={"pattern": "*.py"},
+        result={"ok": True, "files": ["a.py", "b.py"]},
+        duration_ms=12.0,
+    )
+
+    ov = get_usage_overview(state_root)
+    sessions = {s["session_key"]: s for s in ov["sessions"]}
+    assert "chatgpt-dot" in sessions
+    assert sessions["chatgpt-dot"]["model"] == "gpt-6.2-astra"
+    assert sessions["chatgpt-dot"]["pricing_model"] == "gpt-6.2-astra"
+    assert sessions["chatgpt-dot"]["account_label"] == "ChatGPT Dot"
+    assert float(sessions["chatgpt-dot"]["total_cost_usd"]) > 0
+
+    assert "gemini-web:gem4_01" in sessions
+    assert sessions["gemini-web:gem4_01"]["model"] == "gemini-4-neon"
+    assert sessions["gemini-web:gem4_01"]["pricing_model"] == "gemini-4-neon"
+    assert float(sessions["gemini-web:gem4_01"]["total_cost_usd"]) > 0
+
+    # Verify CC Switch rows distinguish openai-official/codex/chatgpt_dot vs gemini-official/gemini/gemini_web
+    conn = sqlite3.connect(str(cc_db))
+    rows = {
+        r[0]: r[1:]
+        for r in conn.execute(
+            "SELECT session_id, provider_id, app_type, provider_type, model, pricing_model FROM proxy_request_logs"
+        ).fetchall()
+    }
+    conn.close()
+    assert rows["chatgpt-dot"] == ("openai-official", "codex", "chatgpt_dot", "gpt-6.2-astra", "gpt-6.2-astra")
+    assert rows["gemini-web:gem4_01"] == ("gemini-official", "gemini", "gemini_web", "gemini-4-neon", "gemini-4-neon")
+
+
+def test_chatgpt_dot_auto_detect_without_caller(tmp_path: Path) -> None:
+    state_root = tmp_path / "state_ua"
+    cc_db = tmp_path / "cc-switch-ua.db"
+    _create_mock_cc_switch_db(cc_db)
+    save_usage_settings(
+        state_root,
+        {
+            "cc_switch_sync_enabled": True,
+            "cc_switch_db_path": str(cc_db),
+        },
+    )
+
+    # Empty caller & session_hint, identified solely via OAuth client_platform
+    record_mcp_call(
+        state_root,
+        tool_name="pc_read_file",
+        base_name="read_file",
+        caller="",
+        session_hint="",
+        args={"path": "README.md"},
+        result={"ok": True, "content": "hello world"},
+        duration_ms=10.0,
+        client_platform="OpenAI ChatGPT",
+        user_agent="openai-mcp/1.0.0",
+    )
+    # Ad-hoc caller ("audit-client") from OpenAI transport still bills as gpt-6.2-astra
+    record_mcp_call(
+        state_root,
+        tool_name="pc_find_files",
+        base_name="find_files",
+        caller="audit-client",
+        session_hint="audit-client",
+        args={"pattern": "*.rs"},
+        result={"ok": True, "files": ["main.rs"]},
+        duration_ms=8.0,
+        client_platform="Custom MCP Client",
+        user_agent="openai-mcp/1.0.0",
+    )
+
+    ov = get_usage_overview(state_root)
+    sessions = {s["session_key"]: s for s in ov["sessions"]}
+    assert "chatgpt-dot" in sessions
+    assert sessions["chatgpt-dot"]["model"] == "gpt-6.2-astra"
+    assert sessions["chatgpt-dot"]["account_label"] == "ChatGPT Dot"
+    assert "audit-client" in sessions
+    assert sessions["audit-client"]["model"] == "gpt-6.2-astra"
+    assert sessions["audit-client"]["account_label"] == "ChatGPT Dot"
+
+

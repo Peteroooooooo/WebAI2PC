@@ -28,11 +28,35 @@ USAGE_SETTINGS_FILENAME = "usage_settings.json"
 MILLION = Decimal("1000000")
 
 DEFAULT_MODEL = "gemini-4-neon"
+DEFAULT_CHATGPT_DOT_MODEL = "gpt-6.2-astra"
 DEFAULT_PRICING_MAP: Dict[str, str] = {
-    "gemini-4-neon": "gemini-3.1-pro-preview",
-    "4 neon": "gemini-3.1-pro-preview",
-    "gemini-4-hydrogen": "gemini-3.5-flash",
-    "4 hydrogen": "gemini-3.5-flash",
+    "gemini-4-neon": "gemini-4-neon",
+    "4 neon": "gemini-4-neon",
+    "gemini-4-hydrogen": "gemini-4-hydrogen",
+    "4 hydrogen": "gemini-4-hydrogen",
+    "gemini-4-carbon": "gemini-4-carbon",
+    "4 carbon": "gemini-4-carbon",
+    "gemini-4-argon": "gemini-4-carbon",
+    "4 argon": "gemini-4-carbon",
+    "chatgpt-dot": DEFAULT_CHATGPT_DOT_MODEL,
+    "chatgpt dot": DEFAULT_CHATGPT_DOT_MODEL,
+    "gpt-dot": DEFAULT_CHATGPT_DOT_MODEL,
+    "dot": DEFAULT_CHATGPT_DOT_MODEL,
+}
+# Official Dec 2026 API standard pricing per 1M tokens (USD):
+# (input, output, cache_read, cache_creation)
+BUILTIN_OFFICIAL_PRICING: Dict[str, Tuple[Decimal, Decimal, Decimal, Decimal]] = {
+    "gemini-4-neon": (Decimal("3.00"), Decimal("15.00"), Decimal("0.15"), Decimal("0")),
+    "gemini-4-carbon": (Decimal("4.00"), Decimal("20.00"), Decimal("0.20"), Decimal("0")),
+    "gemini-4-argon": (Decimal("4.00"), Decimal("20.00"), Decimal("0.20"), Decimal("0")),
+    "gemini-4-hydrogen": (Decimal("1.50"), Decimal("7.50"), Decimal("0.075"), Decimal("0")),
+    "gpt-6.2-astra": (Decimal("8.00"), Decimal("40.00"), Decimal("0.40"), Decimal("10.00")),
+    "gpt-6.2-sol": (Decimal("2.00"), Decimal("10.00"), Decimal("0.10"), Decimal("2.50")),
+    "gpt-6-astra": (Decimal("10.00"), Decimal("50.00"), Decimal("1.00"), Decimal("12.50")),
+    "gpt-6.1-terra": (Decimal("1.00"), Decimal("5.00"), Decimal("0.05"), Decimal("1.25")),
+    "gpt-6.1-sol": (Decimal("2.00"), Decimal("10.00"), Decimal("0.10"), Decimal("2.50")),
+    "gpt-6-sol": (Decimal("2.00"), Decimal("10.00"), Decimal("0.20"), Decimal("2.50")),
+    "gpt-6-luna": (Decimal("0.10"), Decimal("0.50"), Decimal("0.01"), Decimal("0.125")),
 }
 DEFAULT_SYSTEM_OVERHEAD_TOKENS = 10000
 DEFAULT_MCP_SCHEMA_TOKENS = 4200
@@ -246,6 +270,7 @@ def get_usage_settings(state_root: Path) -> Dict[str, Any]:
         "cc_switch_sync_enabled": default_cc.exists(),
         "cc_switch_db_path": str(default_cc),
         "default_model": DEFAULT_MODEL,
+        "default_chatgpt_dot_model": DEFAULT_CHATGPT_DOT_MODEL,
         "model_pricing_map": dict(DEFAULT_PRICING_MAP),
         "system_overhead_tokens": DEFAULT_SYSTEM_OVERHEAD_TOKENS,
         "mcp_schema_tokens": DEFAULT_MCP_SCHEMA_TOKENS,
@@ -272,6 +297,8 @@ def save_usage_settings(state_root: Path, patch: Dict[str, Any]) -> Dict[str, An
         cur["cc_switch_db_path"] = str(patch["cc_switch_db_path"]).strip()
     if "default_model" in patch and str(patch["default_model"] or "").strip():
         cur["default_model"] = str(patch["default_model"]).strip()
+    if "default_chatgpt_dot_model" in patch and str(patch["default_chatgpt_dot_model"] or "").strip():
+        cur["default_chatgpt_dot_model"] = str(patch["default_chatgpt_dot_model"]).strip()
     if "system_overhead_tokens" in patch:
         try:
             cur["system_overhead_tokens"] = max(0, min(200000, int(patch["system_overhead_tokens"])))
@@ -412,10 +439,35 @@ def _open_usage_db(state_root: Path) -> sqlite3.Connection:
     return conn
 
 
+def _is_chatgpt_dot_identifier(raw: Any) -> bool:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return False
+    norm = re.sub(r"[\s_]+", "-", s)
+    if norm in ("chatgpt-dot", "chatgpt", "gpt-dot", "dot", "openai-dot", "codex-dot"):
+        return True
+    return norm.startswith(("chatgpt-dot:", "chatgpt:", "gpt-dot:", "chatgpt-dot-", "gpt-6"))
+
+
+def _is_openai_transport_client(client_platform: Any = "", user_agent: Any = "") -> bool:
+    cp = str(client_platform or "").strip().lower()
+    ua = str(user_agent or "").strip().lower()
+    if "openai" in cp or "chatgpt" in cp:
+        return True
+    if "openai" in ua or "chatgpt" in ua:
+        return True
+    return False
+
+
 def _normalize_session_key(raw: str) -> str:
     s = str(raw or "").strip()
     if not s or s.lower() in ("default", "anonymous", "unknown", "agent"):
         return "mcp:default"
+    if _is_chatgpt_dot_identifier(s):
+        norm = re.sub(r"[\s_]+", "-", s.lower())
+        if norm in ("chatgpt-dot", "chatgpt", "gpt-dot", "dot", "openai-dot", "codex-dot"):
+            return "chatgpt-dot"
+        return norm[:96]
     if s.startswith("c_"):
         return f"gemini-web:{s[2:]}"
     if s.startswith("gemini-web:"):
@@ -443,67 +495,71 @@ def _resolve_pricing_model_name(model: str, settings: Dict[str, Any]) -> str:
 def _lookup_cc_switch_pricing(
     cc_db_path: Path, model: str, settings: Dict[str, Any]
 ) -> Tuple[str, Decimal, Decimal, Decimal, Decimal]:
-    if not cc_db_path.exists():
-        return ("", Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"))
     mapped = _resolve_pricing_model_name(model, settings)
     candidates = [mapped.lower(), str(model or "").strip().lower()]
     if mapped.lower().startswith("models/"):
         candidates.append(mapped.lower().split("/", 1)[1])
 
-    try:
-        conn = sqlite3.connect(f"file:{cc_db_path}?mode=ro", uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        for cand in candidates:
-            if not cand:
-                continue
-            row = cur.execute(
-                """
-                SELECT model_id, input_cost_per_million, output_cost_per_million,
-                       cache_read_cost_per_million, cache_creation_cost_per_million
-                FROM model_pricing
-                WHERE LOWER(model_id) = ?
-                LIMIT 1
-                """,
-                (cand,),
-            ).fetchone()
-            if row:
-                res = (
-                    str(row["model_id"]),
-                    _parse_decimal(row["input_cost_per_million"]),
-                    _parse_decimal(row["output_cost_per_million"]),
-                    _parse_decimal(row["cache_read_cost_per_million"]),
-                    _parse_decimal(row["cache_creation_cost_per_million"]),
-                )
-                conn.close()
-                return res
-        for cand in candidates:
-            if not cand:
-                continue
-            row = cur.execute(
-                """
-                SELECT model_id, input_cost_per_million, output_cost_per_million,
-                       cache_read_cost_per_million, cache_creation_cost_per_million
-                FROM model_pricing
-                WHERE LOWER(model_id) LIKE ?
-                ORDER BY LENGTH(model_id) ASC
-                LIMIT 1
-                """,
-                (f"{cand}%",),
-            ).fetchone()
-            if row:
-                res = (
-                    str(row["model_id"]),
-                    _parse_decimal(row["input_cost_per_million"]),
-                    _parse_decimal(row["output_cost_per_million"]),
-                    _parse_decimal(row["cache_read_cost_per_million"]),
-                    _parse_decimal(row["cache_creation_cost_per_million"]),
-                )
-                conn.close()
-                return res
-        conn.close()
-    except Exception:
-        pass
+    if cc_db_path.exists():
+        try:
+            conn = sqlite3.connect(f"file:{cc_db_path}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            for cand in candidates:
+                if not cand:
+                    continue
+                row = cur.execute(
+                    """
+                    SELECT model_id, input_cost_per_million, output_cost_per_million,
+                           cache_read_cost_per_million, cache_creation_cost_per_million
+                    FROM model_pricing
+                    WHERE LOWER(model_id) = ?
+                    LIMIT 1
+                    """,
+                    (cand,),
+                ).fetchone()
+                if row:
+                    res = (
+                        str(row["model_id"]),
+                        _parse_decimal(row["input_cost_per_million"]),
+                        _parse_decimal(row["output_cost_per_million"]),
+                        _parse_decimal(row["cache_read_cost_per_million"]),
+                        _parse_decimal(row["cache_creation_cost_per_million"]),
+                    )
+                    conn.close()
+                    return res
+            for cand in candidates:
+                if not cand:
+                    continue
+                row = cur.execute(
+                    """
+                    SELECT model_id, input_cost_per_million, output_cost_per_million,
+                           cache_read_cost_per_million, cache_creation_cost_per_million
+                    FROM model_pricing
+                    WHERE LOWER(model_id) LIKE ?
+                    ORDER BY LENGTH(model_id) ASC
+                    LIMIT 1
+                    """,
+                    (f"{cand}%",),
+                ).fetchone()
+                if row:
+                    res = (
+                        str(row["model_id"]),
+                        _parse_decimal(row["input_cost_per_million"]),
+                        _parse_decimal(row["output_cost_per_million"]),
+                        _parse_decimal(row["cache_read_cost_per_million"]),
+                        _parse_decimal(row["cache_creation_cost_per_million"]),
+                    )
+                    conn.close()
+                    return res
+            conn.close()
+        except Exception:
+            pass
+
+    for cand in candidates:
+        if cand in BUILTIN_OFFICIAL_PRICING:
+            in_r, out_r, cr_r, cc_r = BUILTIN_OFFICIAL_PRICING[cand]
+            return (cand, in_r, out_r, cr_r, cc_r)
     return ("", Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"))
 
 
@@ -547,6 +603,13 @@ def _sync_record_to_cc_switch(
     pricing_model, input_cost, output_cost, cache_read_cost, total_cost = _compute_cost_usd(
         cc_db_path, model, settings, input_tokens, output_tokens, cache_read_tokens
     )
+    is_openai_dot = (
+        str(model or "").strip().lower().startswith(("gpt-", "o1", "o3", "o4"))
+        or _is_chatgpt_dot_identifier(session_id)
+    )
+    provider_id = "openai-official" if is_openai_dot else "gemini-official"
+    app_type = "codex" if is_openai_dot else "gemini"
+    provider_type = "chatgpt_dot" if is_openai_dot else "gemini_web"
     try:
         conn = sqlite3.connect(str(cc_db_path), timeout=10.0)
         conn.execute("PRAGMA busy_timeout = 10000")
@@ -562,18 +625,20 @@ def _sync_record_to_cc_switch(
                 status_code, error_message, session_id,
                 provider_type, is_streaming, cost_multiplier, created_at, data_source
             ) VALUES (
-                ?, 'gemini-official', 'gemini', ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, 0,
                 2,
                 ?, ?, ?, '0',
                 ?,
                 ?, ?, NULL,
                 ?, NULL, ?,
-                'gemini_web', 1, '1', ?, 'proxy'
+                ?, 1, '1', ?, 'proxy'
             )
             """,
             (
                 request_id,
+                provider_id,
+                app_type,
                 model,
                 request_model,
                 pricing_model,
@@ -588,6 +653,7 @@ def _sync_record_to_cc_switch(
                 int(first_token_ms) if first_token_ms is not None else None,
                 int(status_code or 200),
                 session_id,
+                provider_type,
                 int(created_at),
             ),
         )
@@ -630,15 +696,29 @@ def record_mcp_call(
     result: Any = None,
     is_error: bool = False,
     duration_ms: float = 0.0,
+    client_platform: str = "",
+    user_agent: str = "",
 ) -> None:
     """Record a single MCP tool execution into local SQLite and real-time sync to CC Switch."""
     try:
         now = time.time()
         session_key = _normalize_session_key(session_hint or caller)
+        is_chatgpt_dot = (
+            _is_chatgpt_dot_identifier(caller)
+            or _is_chatgpt_dot_identifier(session_key)
+            or _is_openai_transport_client(client_platform, user_agent)
+        )
+        if is_chatgpt_dot and session_key == "mcp:default":
+            session_key = "chatgpt-dot"
         arg_bytes, arg_tokens = estimate_payload_size_and_tokens(args)
         result_bytes, result_tokens = estimate_payload_size_and_tokens(result)
         settings = get_usage_settings(state_root)
-        default_model = str(settings.get("default_model") or DEFAULT_MODEL)
+        default_model = (
+            str(settings.get("default_chatgpt_dot_model") or DEFAULT_CHATGPT_DOT_MODEL)
+            if is_chatgpt_dot
+            else str(settings.get("default_model") or DEFAULT_MODEL)
+        )
+        default_account_label = "ChatGPT Dot" if is_chatgpt_dot else "MCP Local"
         sys_overhead = int(settings.get("system_overhead_tokens") or DEFAULT_SYSTEM_OVERHEAD_TOKENS)
         schema_overhead = int(settings.get("mcp_schema_tokens") or DEFAULT_MCP_SCHEMA_TOKENS)
         cc_db = Path(str(settings.get("cc_switch_db_path") or _default_cc_switch_db_path()))
@@ -758,10 +838,11 @@ def record_mcp_call(
                             input_tokens, cache_read_tokens, output_tokens, reasoning_tokens,
                             mcp_arg_tokens, mcp_result_tokens, cumulative_context_tokens,
                             total_cost_usd, latency_ms, first_token_ms, cc_switch_synced, updated_at
-                        ) VALUES (?, 'MCP Local', 'mcp_only', ?, ?, 1, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, ?, ?)
+                        ) VALUES (?, ?, 'mcp_only', ?, ?, 1, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL, ?, ?)
                         """,
                         (
                             session_key,
+                            default_account_label,
                             model_used,
                             pricing_model,
                             err_inc,

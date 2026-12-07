@@ -2857,6 +2857,17 @@ class KernelDispatcher:
                 target_path=resolved_audit_target,
             )
         )
+        req_client_platform = ""
+        req_user_agent = ""
+        try:
+            from cosmos_mcp.protocol.transport import _REQUEST_TRANSPORT_CTX
+
+            _tctx = _REQUEST_TRANSPORT_CTX.get()
+            if _tctx is not None:
+                req_client_platform = str(getattr(_tctx, "client_platform", "") or "")
+                req_user_agent = str(getattr(_tctx, "user_agent", "") or "")
+        except Exception:
+            pass
         _submit_usage_record(
             record_mcp_call,
             st_root,
@@ -2868,5 +2879,7 @@ class KernelDispatcher:
             result=result,
             is_error=is_error,
             duration_ms=dur_ms,
+            client_platform=req_client_platform,
+            user_agent=req_user_agent,
         )
         return result, is_error
