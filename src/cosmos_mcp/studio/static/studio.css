@@ -4166,6 +4166,28 @@ html[data-theme="dark"] .safety-radio-group .safety-seg-btn[data-safety="full_po
 }
 
 .settings-group { margin-bottom: 20px; }
+
+/* Compact token values in the existing Accounts and Realtime columns. */
+.usage-token-cell {
+  padding: 7px 8px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-token-lines { display: inline-grid; gap: 2px; margin: 0; }
+.usage-token-lines > div {
+  display: grid;
+  grid-template-columns: auto minmax(3ch, 1fr);
+  align-items: baseline;
+  gap: 8px;
+}
+.usage-token-lines dt { color: var(--muted); font-size: 10px; }
+.usage-token-lines dd { margin: 0; text-align: right; }
+.usage-token-lines .usage-token-total-line {
+  border-top: 1px solid var(--border);
+  padding-top: 2px;
+  font-weight: 700;
+}
 .settings-group:last-child { margin-bottom: 0; }
 
 .settings-group-title {

@@ -8608,8 +8608,9 @@
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-lang"] });
   }
 
+  var DEFAULT_USAGE_RANGE = "today";
   var usageState = {
-    range: "all",
+    range: DEFAULT_USAGE_RANGE,
     tab: "accounts",
     autoTimer: null,
     lastDoc: null
@@ -8657,6 +8658,31 @@
       var col = ok ? "#22c55e" : "#ef4444";
       return '<span style="display:inline-block;width:5px;height:14px;border-radius:2px;margin-right:2px;background:' + col + ';vertical-align:middle;"></span>';
     }).join("");
+  }
+
+  var usageTokenExactFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+  var usageTokenCompactFormat = new Intl.NumberFormat("en", {
+    notation: "compact", maximumSignificantDigits: 4
+  });
+
+  function renderUsageTokenValue(value) {
+    var exact = _uEsc(usageTokenExactFormat.format(value));
+    return '<span title="' + exact + ' tokens"><span aria-hidden="true">' +
+      _uEsc(usageTokenCompactFormat.format(value)) + '</span><span class="sr-only">' + exact +
+      ' tokens</span></span>';
+  }
+
+  function renderUsageTokenCell(row, totalOnly) {
+    // The tracker stores uncached input and cache reads separately.
+    var input = Number(row.input_tokens || 0) + Number(row.cache_read_tokens || 0);
+    var output = Number(row.output_tokens || 0);
+    var total = renderUsageTokenValue(input + output);
+    if (totalOnly) return '<td class="usage-token-cell"><strong>' + total + '</strong></td>';
+    return '<td class="usage-token-cell"><dl class="usage-token-lines">' +
+      '<div><dt>IN</dt><dd>' + renderUsageTokenValue(input) + '</dd></div>' +
+      '<div><dt>OUT</dt><dd>' + renderUsageTokenValue(output) + '</dd></div>' +
+      '<div class="usage-token-total-line"><dt>TOTAL</dt><dd>' + total + '</dd></div>' +
+      '</dl></td>';
   }
 
   function renderUsageOverview(doc) {
@@ -8755,7 +8781,7 @@
             '<td style="padding:7px 8px;white-space:nowrap;">' + renderStatusBars(a.recent_statuses) + "</td>" +
             '<td style="padding:7px 8px;font-weight:600;color:' + (a.success_rate >= 90 ? "#16a34a" : "#d97706") + ';">' + String(a.success_rate || 0) + "%</td>" +
             '<td style="padding:7px 8px;">' + String(a.calls || 0) + "</td>" +
-            '<td style="padding:7px 8px;">' + fmtTok(a.input_tokens) + "+" + fmtTok(a.cache_read_tokens) + "c / " + fmtTok(a.output_tokens) + "</td>" +
+            renderUsageTokenCell(a, true) +
             '<td style="padding:7px 8px;white-space:nowrap;">' + _uEsc(tpsStr) + " · " + _uEsc(ttftStr) + "</td>" +
             '<td style="padding:7px 8px;font-weight:600;">' + fmtCost(a.total_cost_usd) + "</td>" +
             "</tr>"
@@ -8794,9 +8820,6 @@
           var stHtml = r.is_error
             ? '<span style="color:#dc2626;font-weight:600;">● Failed</span>'
             : '<span style="color:#16a34a;font-weight:600;">● Success</span>';
-          var tokStr = r.kind === "task_turn"
-            ? (fmtTok(r.input_tokens) + "+" + fmtTok(r.cache_read_tokens) + "c / " + fmtTok(r.output_tokens))
-            : ("返回 " + fmtTok(r.input_tokens) + " / 入参 " + fmtTok(r.output_tokens));
           return (
             '<tr style="border-bottom:1px solid var(--border);">' +
             '<td style="padding:6px 8px;white-space:nowrap;font-family:monospace;">' + _uEsc(tsStr) + "</td>" +
@@ -8805,7 +8828,7 @@
             '<td style="padding:6px 8px;white-space:nowrap;">' + stHtml + "</td>" +
             '<td style="padding:6px 8px;">' + (r.tps > 0 ? String(r.tps) : "—") + "</td>" +
             '<td style="padding:6px 8px;white-space:nowrap;">' + fmtMs(r.first_token_ms) + " / " + fmtMs(r.latency_ms) + "</td>" +
-            '<td style="padding:6px 8px;white-space:nowrap;">' + _uEsc(tokStr) + "</td>" +
+            renderUsageTokenCell(r) +
             '<td style="padding:6px 8px;">' + (r.total_cost_usd ? fmtCost(r.total_cost_usd) : "—") + "</td>" +
             "</tr>"
           );
@@ -8816,7 +8839,7 @@
 
   function loadUsageOverview() {
     var qs = new URLSearchParams();
-    qs.set("range", usageState.range || "all");
+    qs.set("range", usageState.range || DEFAULT_USAGE_RANGE);
     if ($("usage-search-input") && $("usage-search-input").value.trim()) qs.set("q", $("usage-search-input").value.trim());
     if ($("usage-filter-account") && $("usage-filter-account").value) qs.set("account", $("usage-filter-account").value);
     if ($("usage-filter-model") && $("usage-filter-model").value) qs.set("model", $("usage-filter-model").value);
@@ -8841,7 +8864,7 @@
   function bindUsageEvents() {
     document.querySelectorAll("[data-usage-range]").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        usageState.range = btn.getAttribute("data-usage-range") || "all";
+        usageState.range = btn.getAttribute("data-usage-range") || DEFAULT_USAGE_RANGE;
         document.querySelectorAll("[data-usage-range]").forEach(function (b) {
           b.classList.toggle("active", b === btn);
         });
@@ -8891,8 +8914,9 @@
       syncBtn.addEventListener("click", function () {
         apiFetch("/api/studio/usage/sync-cc-switch", { method: "POST", body: {} })
           .then(function (res) {
-            if (res && res.overview) renderUsageOverview(res.overview);
-            showToast(res && res.ok ? ("已同步 " + (res.synced_count || 0) + " 条会话到 CC Switch") : ((res && res.error) || "同步失败"), !(res && res.ok));
+            var synced = res && res.ok;
+            if (synced) loadUsageOverview();
+            showToast(synced ? ("已同步 " + (res.synced_count || 0) + " 条会话到 CC Switch") : ((res && res.error) || "同步失败"), !synced);
           })
           .catch(function () { showToast("同步 CC Switch 失败", true); });
       });
@@ -8909,7 +8933,7 @@
     if (ccChk) {
       ccChk.addEventListener("change", function () {
         apiFetch("/api/studio/usage/settings", { method: "POST", body: { cc_switch_sync_enabled: Boolean(ccChk.checked) } })
-          .then(function (doc) { renderUsageOverview(doc); showToast("已保存 CC Switch 同步设置"); })
+          .then(function () { loadUsageOverview(); showToast("已保存 CC Switch 同步设置"); })
           .catch(function () { showToast("保存设置失败", true); });
       });
     }
@@ -8917,7 +8941,7 @@
     if (neonSel) {
       neonSel.addEventListener("change", function () {
         apiFetch("/api/studio/usage/settings", { method: "POST", body: { neon_pricing_target: neonSel.value } })
-          .then(function (doc) { renderUsageOverview(doc); showToast("已更新 4 Neon 定价映射：" + neonSel.value); })
+          .then(function () { loadUsageOverview(); showToast("已更新 4 Neon 定价映射：" + neonSel.value); })
           .catch(function () { showToast("更新定价映射失败", true); });
       });
     }

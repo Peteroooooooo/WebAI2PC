@@ -1401,6 +1401,7 @@ class RequestTransportContext:
     is_gemini: bool = False
     scopes: Optional[frozenset[str]] = None
     session_hint: str = "http"
+    mcp_session_id: str = ""
     is_remote: bool = True
     public_url: str = ""
     preview_secret: bytes = b""
@@ -2709,6 +2710,7 @@ class McpTransportEnvelopeASGI:
             is_gemini=is_gemini,
             scopes=scopes_fset,
             session_hint=sess_hint,
+            mcp_session_id=mcp_sid,
             is_remote=is_remote_req,
             public_url=pub_u,
             preview_secret=prev_sec,

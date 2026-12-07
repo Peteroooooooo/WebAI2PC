@@ -2098,11 +2098,11 @@
               <div class="card" style="padding:10px 12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
                 <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
                   <div class="rules-mode-seg" id="usage-range-group" role="radiogroup" aria-label="时间范围" style="flex-wrap:nowrap;">
-                    <button type="button" class="rules-mode-seg-btn" data-usage-range="today">Today</button>
+                    <button type="button" class="rules-mode-seg-btn active" data-usage-range="today">Today</button>
                     <button type="button" class="rules-mode-seg-btn" data-usage-range="7d">7d</button>
                     <button type="button" class="rules-mode-seg-btn" data-usage-range="14d">14d</button>
                     <button type="button" class="rules-mode-seg-btn" data-usage-range="30d">30d</button>
-                    <button type="button" class="rules-mode-seg-btn active" data-usage-range="all">All</button>
+                    <button type="button" class="rules-mode-seg-btn" data-usage-range="all">All</button>
                   </div>
                   <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1 1 260px;justify-content:flex-end;">
                     <input type="search" id="usage-search-input" class="flex-input" placeholder="搜索账号、模型、工具或会话..." style="min-width:180px;max-width:260px;height:32px;">
@@ -2197,7 +2197,7 @@
                         <th style="padding:6px 8px;">RECENT STATUS</th>
                         <th style="padding:6px 8px;">SUCCESS RATE</th>
                         <th style="padding:6px 8px;">CALLS</th>
-                        <th style="padding:6px 8px;">TOKENS (IN+C / OUT)</th>
+                        <th scope="col" style="padding:6px 8px;">TOTAL</th>
                         <th style="padding:6px 8px;">TPS / TTFT</th>
                         <th style="padding:6px 8px;">COST</th>
                       </tr>
@@ -2236,7 +2236,7 @@
                         <th style="padding:6px 8px;">STATUS</th>
                         <th style="padding:6px 8px;">TPS</th>
                         <th style="padding:6px 8px;">TTFT / ELAPSED</th>
-                        <th style="padding:6px 8px;">TOKENS</th>
+                        <th scope="col" style="padding:6px 8px;">TOKENS</th>
                         <th style="padding:6px 8px;">COST</th>
                       </tr>
                     </thead>

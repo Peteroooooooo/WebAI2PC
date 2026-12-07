@@ -2859,6 +2859,7 @@ class KernelDispatcher:
         )
         req_client_platform = ""
         req_user_agent = ""
+        req_mcp_sid = ""
         try:
             from cosmos_mcp.protocol.transport import _REQUEST_TRANSPORT_CTX
 
@@ -2866,15 +2867,23 @@ class KernelDispatcher:
             if _tctx is not None:
                 req_client_platform = str(getattr(_tctx, "client_platform", "") or "")
                 req_user_agent = str(getattr(_tctx, "user_agent", "") or "")
+                req_mcp_sid = str(getattr(_tctx, "mcp_session_id", "") or "").strip()
         except Exception:
             pass
+        usage_session_hint = str(norm_args.get("session_id") or caller or "").strip()
+        if not usage_session_hint and req_mcp_sid:
+            _plat_low = f"{req_client_platform} {req_user_agent}".lower()
+            if "openai" in _plat_low or "chatgpt" in _plat_low:
+                usage_session_hint = f"chatgpt-dot:{req_mcp_sid}"
+            else:
+                usage_session_hint = f"mcp-sid:{req_mcp_sid}"
         _submit_usage_record(
             record_mcp_call,
             st_root,
             tool_name=resolved_name,
             base_name=base_name,
             caller=caller,
-            session_hint=str(norm_args.get("session_id") or caller or ""),
+            session_hint=usage_session_hint,
             args=norm_args,
             result=result,
             is_error=is_error,
