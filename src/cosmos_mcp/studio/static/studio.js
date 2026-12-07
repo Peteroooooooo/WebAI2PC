@@ -8705,7 +8705,11 @@
     if ($("usage-kpi-tokens")) $("usage-kpi-tokens").textContent = fmtTok(sum.total_tokens);
     if ($("usage-kpi-tokens-sub")) $("usage-kpi-tokens-sub").textContent = sum.reasoning_tokens > 0 ? ("Reasoning " + fmtTok(sum.reasoning_tokens)) : "Reasoning —（待前端采集）";
     if ($("usage-kpi-input")) $("usage-kpi-input").textContent = fmtTok(sum.input_tokens);
-    if ($("usage-kpi-input-sub")) $("usage-kpi-input-sub").textContent = "of token mix " + String(sum.input_share_pct || 0) + "%";
+    if ($("usage-kpi-input-sub")) {
+      var uncachedPct = sum.uncached_input_share_pct != null ? sum.uncached_input_share_pct : (sum.input_share_pct || 0);
+      var totalIn = sum.total_input_tokens != null ? sum.total_input_tokens : (Number(sum.input_tokens || 0) + Number(sum.cache_read_tokens || 0));
+      $("usage-kpi-input-sub").textContent = "新增占比 " + String(uncachedPct) + "% · 含缓存 " + fmtTok(totalIn);
+    }
     if ($("usage-kpi-output")) $("usage-kpi-output").textContent = fmtTok(sum.output_tokens);
     if ($("usage-kpi-output-sub")) $("usage-kpi-output-sub").textContent = "of token mix " + String(sum.output_share_pct || 0) + "%";
     if ($("usage-kpi-cached")) $("usage-kpi-cached").textContent = fmtTok(sum.cache_read_tokens);
@@ -8817,19 +8821,31 @@
       } else {
         rtBody.innerHTML = realtime.map(function (r) {
           var tsStr = r.ts ? new Date(r.ts * 1000).toLocaleTimeString() : "-";
+          var isMerged = Boolean(r.ingested);
           var stHtml = r.is_error
             ? '<span style="color:#dc2626;font-weight:600;">● Failed</span>'
-            : '<span style="color:#16a34a;font-weight:600;">● Success</span>';
+            : (isMerged
+              ? '<span style="color:#64748b;font-weight:600;">● 已归并</span>'
+              : '<span style="color:#16a34a;font-weight:600;">● Success</span>');
+          var rowStyle = isMerged
+            ? 'border-bottom:1px solid var(--border);opacity:0.58;'
+            : 'border-bottom:1px solid var(--border);';
+          var tokCell = isMerged
+            ? '<td class="usage-token-cell"><span class="item-meta" title="已合并计入所属 Task 轮次，不重复计入总计">已归并 · ' + fmtTok((Number(r.input_tokens || 0) + Number(r.cache_read_tokens || 0) + Number(r.output_tokens || 0))) + '</span></td>'
+            : renderUsageTokenCell(r);
+          var costCell = isMerged
+            ? '<td style="padding:6px 8px;"><span class="item-meta">见轮次</span></td>'
+            : '<td style="padding:6px 8px;">' + (r.total_cost_usd ? fmtCost(r.total_cost_usd) : "—") + "</td>";
           return (
-            '<tr style="border-bottom:1px solid var(--border);">' +
+            '<tr style="' + rowStyle + '">' +
             '<td style="padding:6px 8px;white-space:nowrap;font-family:monospace;">' + _uEsc(tsStr) + "</td>" +
             '<td style="padding:6px 8px;"><div>' + _uEsc(maskAccountLabel(r.account_label)) + '</div><div class="item-meta">' + _uEsc(r.source || "mcp_only") + "</div></td>" +
             '<td style="padding:6px 8px;"><div style="font-family:monospace;">' + _uEsc(r.model || "-") + '</div><div class="item-meta">' + _uEsc(r.tool_or_step || "-") + "</div></td>" +
             '<td style="padding:6px 8px;white-space:nowrap;">' + stHtml + "</td>" +
             '<td style="padding:6px 8px;">' + (r.tps > 0 ? String(r.tps) : "—") + "</td>" +
             '<td style="padding:6px 8px;white-space:nowrap;">' + fmtMs(r.first_token_ms) + " / " + fmtMs(r.latency_ms) + "</td>" +
-            renderUsageTokenCell(r) +
-            '<td style="padding:6px 8px;">' + (r.total_cost_usd ? fmtCost(r.total_cost_usd) : "—") + "</td>" +
+            tokCell +
+            costCell +
             "</tr>"
           );
         }).join("");

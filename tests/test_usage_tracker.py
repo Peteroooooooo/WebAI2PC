@@ -560,9 +560,9 @@ def test_chatgpt_dot_idle_reset_anon_cap_and_start_ts_parallel_burst(tmp_path: P
             client_platform="ChatGPT", args={"path": "a.py"}, result="z" * 2000, duration_ms=2000.0,
         )
 
-    # 4. Idle gap > 300s (t=1500.0, effective_dt=424s > ANONYMOUS_SESSION_IDLE_RESET_SEC)
+    # 4. Idle gap > ANONYMOUS_SESSION_IDLE_RESET_SEC (1800s)
     #    Must reset prev_ctx = 0 instead of charging stale context as uncached input!
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1500.0):
+    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=2950.0):
         record_mcp_call(
             tmp_path, tool_name="pc_run_command", base_name="run_command",
             client_platform="ChatGPT", args={"cmd": "echo 2"}, result="ok", duration_ms=1000.0,
@@ -585,11 +585,11 @@ def test_chatgpt_dot_idle_reset_anon_cap_and_start_ts_parallel_burst(tmp_path: P
         assert rows[3]["step_input_tokens"] < 15000
         assert rows[3]["step_turn_inc"] == 1
 
-    # 5. Anonymous bucket cap stays <= ANONYMOUS_MAX_CONTEXT_TOKENS (200k), never 1M
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1510.0):
+    # 5. Anonymous bucket cap stays <= ANONYMOUS_MAX_CONTEXT_TOKENS (500k), never 1M
+    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=2960.0):
         record_mcp_call(
             tmp_path, tool_name="pc_read_file", base_name="read_file",
-            client_platform="ChatGPT", args={"path": "big.txt"}, result="word " * 250000, duration_ms=100.0,
+            client_platform="ChatGPT", args={"path": "big.txt"}, result="word " * 600000, duration_ms=100.0,
         )
     with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
         db.row_factory = sqlite3.Row
@@ -625,6 +625,162 @@ def test_chatgpt_dot_browser_merge_retires_anonymous_dot_and_isolates_gemini(tmp
         assert "dot-turn-1" in rids
         # Gemini provisional call remains untouched, ChatGPT Dot provisional call was retired
         assert len(rids) == 2
+
+
+def test_streamable_http_mcp_sid_merges_and_retires_in_cc_switch(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    cc = tmp_path / "cc.db"
+    _create_mock_cc_switch_db(cc)
+    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": True})
+
+    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=3000.0):
+        record_mcp_call(
+            tmp_path, tool_name="pc_read_file", base_name="read_file",
+            session_hint="mcp-sid:s_abc123", args={"path": "a.py"}, result="hello" * 200, duration_ms=40.0,
+        )
+        record_mcp_call(
+            tmp_path, tool_name="pc_read_file", base_name="read_file",
+            session_hint="chatgpt-dot:s_xyz789", client_platform="ChatGPT", args={"path": "b.py"}, result="world" * 200, duration_ms=40.0,
+        )
+
+    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=3001.0):
+        gem_turn = ingest_browser_turn(tmp_path, {
+            "session_id": "gemini-web:conv_gem_1",
+            "request_id": "gem-sid-turn-1",
+            "model": "gemini-4-neon",
+            "prompt_tokens": 50,
+            "visible_output_tokens": 120,
+            "turn_started_at": 2999.0,
+            "turn_completed_at": 3001.0,
+        })
+        dot_turn = ingest_browser_turn(tmp_path, {
+            "session_id": "chatgpt-dot:conv_dot_1",
+            "request_id": "dot-sid-turn-1",
+            "model": "gpt-6.2-astra",
+            "prompt_tokens": 50,
+            "visible_output_tokens": 120,
+            "turn_started_at": 2999.0,
+            "turn_completed_at": 3001.0,
+        })
+    assert gem_turn["mcp_calls_merged"] == 1
+    assert dot_turn["mcp_calls_merged"] == 1
+    with closing(sqlite3.connect(cc)) as db:
+        rids = {r[0] for r in db.execute("SELECT request_id FROM proxy_request_logs")}
+        assert rids == {"gem-sid-turn-1", "dot-sid-turn-1"}
+
+
+def test_sequential_2s_gap_not_swallowed_by_burst_window(tmp_path: Path) -> None:
+    cc = tmp_path / "cc.db"
+    _create_mock_cc_switch_db(cc)
+    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": False})
+
+    record_mcp_call(
+        tmp_path, tool_name="pc_find_files", base_name="find_files",
+        session_hint="c_seq_gap", args={"path": "."}, result="file.py\n" * 100,
+        duration_ms=50.0, recorded_ts=4000.0,
+    )
+    # 2.2s later (> 1.5s burst window) -> sequential LLM step MUST count prefix cache read!
+    record_mcp_call(
+        tmp_path, tool_name="pc_read_file", base_name="read_file",
+        session_hint="c_seq_gap", args={"path": "file.py"}, result="code\n" * 100,
+        duration_ms=50.0, recorded_ts=4002.25,
+    )
+    with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT * FROM mcp_tool_calls WHERE session_key='gemini-web:seq_gap' ORDER BY id ASC").fetchall()
+        assert len(rows) == 2
+        assert rows[1]["step_cache_read_tokens"] > 14000
+        assert rows[1]["step_turn_inc"] == 1
+
+
+def test_media_strip_plain_text_blocks_and_base64_model_args() -> None:
+    # Plain text content_blocks must NOT add phantom 258 image tokens
+    _, t_plain = estimate_payload_size_and_tokens({
+        "ok": True,
+        "content_blocks": [{"type": "text", "text": "hello world"}],
+    }, strip_media=True)
+    assert t_plain < 100
+
+    # Model-generated Base64 args (strip_media=False) must NOT be collapsed to 258 tokens
+    _, t_b64_arg = estimate_payload_size_and_tokens(
+        {"path": "out.bin", "encoding": "base64", "content": "A" * 40000},
+        strip_media=False,
+    )
+    assert t_b64_arg > 5000
+
+
+def test_ingest_browser_turn_step_ttl_anon_reset_and_overview_fields(tmp_path: Path) -> None:
+    cc = tmp_path / "cc.db"
+    _create_mock_cc_switch_db(cc)
+    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": False})
+
+    # Step 1 at t=5000, Step 2 at t=5360 (360s gap > CACHE_TTL_SEC=300)
+    record_mcp_call(
+        tmp_path, tool_name="pc_run_command", base_name="run_command",
+        session_hint="c_ttl_test", args={"cmd": "build"}, result="ok" * 100,
+        duration_ms=100.0, recorded_ts=5000.0,
+    )
+    record_mcp_call(
+        tmp_path, tool_name="pc_read_file", base_name="read_file",
+        session_hint="c_ttl_test", args={"path": "log.txt"}, result="done" * 100,
+        duration_ms=100.0, recorded_ts=5360.0,
+    )
+    res = ingest_browser_turn(tmp_path, {
+        "session_id": "gemini-web:ttl_test",
+        "request_id": "ttl-turn-1",
+        "prompt_tokens": 50,
+        "visible_output_tokens": 80,
+        "turn_started_at": 4999.0,
+        "turn_completed_at": 5361.0,
+    })
+    assert res["mcp_calls_merged"] == 2
+    # Step 2 expired cache (>300s) -> billed to input_tokens instead of cache_read_tokens
+    assert res["input_tokens"] > 28000
+
+    ov = get_usage_overview(tmp_path)
+    assert "uncached_input_share_pct" in ov["summary"]
+    assert "total_input_tokens" in ov["summary"]
+    ingested_mcp = [r for r in ov["realtime"] if r["kind"] == "mcp_call"]
+    assert len(ingested_mcp) == 2
+    assert all(r["ingested"] is True for r in ingested_mcp)
+
+
+def test_userscript_guards_prev_resp_and_model_reset() -> None:
+    js = build_task_tracker_script("http://127.0.0.1:8096", for_ferdium=False)
+    assert "prevLastResp" in js
+    assert "__webai2pcFinalized" in js
+    assert "lastKnownSessionId" in js
+    assert "setTimeout(finalizeTurn, 4500)" in js
+    assert "fileChips" in js
+    assert "*://chatgpt.com/*" in js
+    assert "*://chat.openai.com/*" in js
+    assert 'data-message-author-role="assistant"' in js
+    assert "chatgpt-dot:" in js
+
+
+def test_pure_mcp_implicit_reasoning_fallback_and_browser_supersede(tmp_path: Path) -> None:
+    cc = tmp_path / "cc.db"
+    _create_mock_cc_switch_db(cc)
+    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": False})
+
+    record_mcp_call(
+        tmp_path, tool_name="pc_find_files", base_name="find_files",
+        session_hint="chatgpt-dot", client_platform="ChatGPT",
+        args={"path": "."}, result="a.py", duration_ms=50.0, recorded_ts=6000.0,
+    )
+    # 20s thinking pause before next step -> adds implicit reasoning (~(20-1.5)*45 = 832 tokens)
+    record_mcp_call(
+        tmp_path, tool_name="pc_read_file", base_name="read_file",
+        session_hint="chatgpt-dot", client_platform="ChatGPT",
+        args={"path": "a.py"}, result="print(1)", duration_ms=50.0, recorded_ts=6020.05,
+    )
+    with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT arg_tokens, step_output_tokens FROM mcp_tool_calls ORDER BY id ASC").fetchall()
+        assert rows[1]["step_output_tokens"] > rows[1]["arg_tokens"] + 500
+
+
 
 
 

@@ -1883,6 +1883,77 @@ class KernelDispatcher:
         bound_node_id: str = "",
     ) -> Tuple[Any, bool]:
         """Dispatch a tool call and return `(payload_or_blocks, is_error)`."""
+        t0_usage = time.monotonic()
+        usage_meta: Dict[str, Any] = {}
+        result, is_error = await self._call_tool_raw_impl(
+            name,
+            arguments,
+            scopes=scopes,
+            readonly_only=readonly_only,
+            session_hint=session_hint,
+            client_platform=client_platform,
+            bound_node_id=bound_node_id,
+            _usage_meta=usage_meta,
+        )
+        try:
+            dur_ms = round((time.monotonic() - t0_usage) * 1000, 2)
+            recorded_ts = time.time()
+            st_root = usage_meta.get("st_root") or getattr(self.policy, "state_root", None)
+            if st_root is not None:
+                req_client_platform = str(client_platform or "")
+                req_user_agent = ""
+                req_mcp_sid = ""
+                try:
+                    from cosmos_mcp.protocol.transport import _REQUEST_TRANSPORT_CTX
+
+                    _tctx = _REQUEST_TRANSPORT_CTX.get()
+                    if _tctx is not None:
+                        req_client_platform = str(getattr(_tctx, "client_platform", "") or req_client_platform)
+                        req_user_agent = str(getattr(_tctx, "user_agent", "") or "")
+                        req_mcp_sid = str(getattr(_tctx, "mcp_session_id", "") or "").strip()
+                except Exception:
+                    pass
+                explicit_sid = str(usage_meta.get("explicit_session_id") or "").strip()
+                caller_val = str(usage_meta.get("caller") or "").strip()
+                usage_session_hint = str(explicit_sid or caller_val or "").strip()
+                if not usage_session_hint and req_mcp_sid:
+                    _plat_low = f"{req_client_platform} {req_user_agent}".lower()
+                    if "openai" in _plat_low or "chatgpt" in _plat_low:
+                        usage_session_hint = f"chatgpt-dot:{req_mcp_sid}"
+                    else:
+                        usage_session_hint = f"mcp-sid:{req_mcp_sid}"
+                _submit_usage_record(
+                    record_mcp_call,
+                    st_root,
+                    tool_name=str(usage_meta.get("resolved_name") or name or ""),
+                    base_name=str(usage_meta.get("base_name") or name or ""),
+                    caller=caller_val,
+                    session_hint=usage_session_hint,
+                    args=usage_meta.get("norm_args") if "norm_args" in usage_meta else (arguments or {}),
+                    result=result,
+                    is_error=bool(is_error),
+                    duration_ms=dur_ms,
+                    client_platform=req_client_platform,
+                    user_agent=req_user_agent,
+                    recorded_ts=recorded_ts,
+                )
+        except Exception:
+            pass
+        return result, is_error
+
+    async def _call_tool_raw_impl(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        *,
+        scopes: Optional[Iterable[str]] = None,
+        readonly_only: bool = False,
+        session_hint: str = "http",
+        client_platform: str = "",
+        bound_node_id: str = "",
+        _usage_meta: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Any, bool]:
+        """Internal implementation of `call_tool_raw`."""
         _LAST_ROUTED_NODE_ID.set("")
         t0 = time.monotonic()
         self.load_registered_capabilities()
@@ -1899,6 +1970,17 @@ class KernelDispatcher:
         caller = raw_caller or explicit_session_id
         if caller and not raw_caller:
             norm_args["caller"] = caller
+        if _usage_meta is not None:
+            _usage_meta.update(
+                {
+                    "resolved_name": resolved_name,
+                    "base_name": base_name,
+                    "explicit_session_id": explicit_session_id,
+                    "caller": caller,
+                    "norm_args": norm_args,
+                    "st_root": getattr(self.policy, "state_root", None),
+                }
+            )
         scope_fset = frozenset(str(s) for s in scopes) if scopes is not None else None
 
         notice = self.consume_policy_change_notice(session_hint=session_hint, caller=explicit_session_id or caller)
@@ -2857,38 +2939,6 @@ class KernelDispatcher:
                 target_path=resolved_audit_target,
             )
         )
-        req_client_platform = ""
-        req_user_agent = ""
-        req_mcp_sid = ""
-        try:
-            from cosmos_mcp.protocol.transport import _REQUEST_TRANSPORT_CTX
-
-            _tctx = _REQUEST_TRANSPORT_CTX.get()
-            if _tctx is not None:
-                req_client_platform = str(getattr(_tctx, "client_platform", "") or "")
-                req_user_agent = str(getattr(_tctx, "user_agent", "") or "")
-                req_mcp_sid = str(getattr(_tctx, "mcp_session_id", "") or "").strip()
-        except Exception:
-            pass
-        usage_session_hint = str(norm_args.get("session_id") or caller or "").strip()
-        if not usage_session_hint and req_mcp_sid:
-            _plat_low = f"{req_client_platform} {req_user_agent}".lower()
-            if "openai" in _plat_low or "chatgpt" in _plat_low:
-                usage_session_hint = f"chatgpt-dot:{req_mcp_sid}"
-            else:
-                usage_session_hint = f"mcp-sid:{req_mcp_sid}"
-        _submit_usage_record(
-            record_mcp_call,
-            st_root,
-            tool_name=resolved_name,
-            base_name=base_name,
-            caller=caller,
-            session_hint=usage_session_hint,
-            args=norm_args,
-            result=result,
-            is_error=is_error,
-            duration_ms=dur_ms,
-            client_platform=req_client_platform,
-            user_agent=req_user_agent,
-        )
+        if _usage_meta is not None:
+            _usage_meta["st_root"] = st_root
         return result, is_error

@@ -65,13 +65,18 @@ DEFAULT_MCP_SCHEMA_TOKENS = 4200
 CACHE_MIN_TOKENS = 1024
 CACHE_TTL_SEC = 300
 MAX_CONTEXT_TOKENS = 1000000
-ANONYMOUS_MAX_CONTEXT_TOKENS = 200000
+ANONYMOUS_MAX_CONTEXT_TOKENS = 500000
 DEFAULT_SESSION_IDLE_RESET_SEC = 1800
-ANONYMOUS_SESSION_IDLE_RESET_SEC = CACHE_TTL_SEC
+ANONYMOUS_SESSION_IDLE_RESET_SEC = 1800
 ANONYMOUS_SESSION_KEYS = frozenset({"mcp:default", "chatgpt-dot"})
-PARALLEL_BURST_WINDOW_SEC = 4.0
+PARALLEL_BURST_WINDOW_SEC = 1.5
+MCP_IMPLICIT_REASONING_MIN_DT_SEC = 3.0
+MCP_IMPLICIT_REASONING_MAX_DT_SEC = 180.0
+MCP_IMPLICIT_REASONING_TOK_PER_SEC = 45.0
+MCP_IMPLICIT_REASONING_CAP_TOKENS = 12000
 
 _DB_LOCK = threading.RLock()
+_CC_SYNC_LOCK = threading.Lock()
 _INITIALIZED_DBS: set = set()
 _DATA_URI_B64_RE = re.compile(r"data:(?:image|audio|video|application/pdf)[^;\"'\s]*;base64,[A-Za-z0-9+/=]{128,}")
 _RAW_B64_BLOB_RE = re.compile(r'"[A-Za-z0-9+/=]{1500,}"')
@@ -205,7 +210,19 @@ def _strip_media_blobs(obj: Any) -> Tuple[Any, int]:
             elif kl in ("content_blocks", "images") and isinstance(v, list):
                 san_v, cnt = _strip_media_blobs(v)
                 out_dict[k] = san_v
-                media_cnt += max(cnt, len(v)) if cnt == 0 and any(isinstance(x, (str, dict)) for x in v) else cnt
+                if cnt == 0:
+                    non_text_media = sum(
+                        1
+                        for x in v
+                        if (isinstance(x, str) and len(x) > 128)
+                        or (
+                            isinstance(x, dict)
+                            and str(x.get("type") or "").strip().lower() not in ("text", "")
+                        )
+                    )
+                    media_cnt += non_text_media
+                else:
+                    media_cnt += cnt
             else:
                 san_v, cnt = _strip_media_blobs(v)
                 out_dict[k] = san_v
@@ -220,12 +237,14 @@ def _strip_media_blobs(obj: Any) -> Tuple[Any, int]:
     return obj, 0
 
 
-def estimate_payload_size_and_tokens(payload: Any) -> Tuple[int, int]:
+def estimate_payload_size_and_tokens(payload: Any, *, strip_media: bool = True) -> Tuple[int, int]:
     """Estimate UTF-8 byte length and token count for an MCP argument/result object."""
     if payload is None:
         return 0, 0
     if isinstance(payload, str):
         raw_bytes = len(payload.encode("utf-8", errors="ignore"))
+        if not strip_media:
+            return raw_bytes, estimate_tokens(payload)
         cleaned, media_cnt = _strip_media_blobs(payload)
         if len(cleaned) > 1500:
             cleaned, extra_n = _RAW_B64_BLOB_RE.subn('"<media>"', cleaned)
@@ -234,6 +253,8 @@ def estimate_payload_size_and_tokens(payload: Any) -> Tuple[int, int]:
     try:
         serialized_raw = json.dumps(payload, ensure_ascii=False, default=str)
         raw_bytes = len(serialized_raw.encode("utf-8", errors="ignore"))
+        if not strip_media:
+            return raw_bytes, estimate_tokens(serialized_raw)
         sanitized, media_cnt = _strip_media_blobs(payload)
         serialized = (
             json.dumps(sanitized, ensure_ascii=False, default=str)
@@ -715,7 +736,10 @@ def _retire_cc_switch_calls(conn: sqlite3.Connection, request_ids: List[str], se
     for offset in range(0, len(ids), 400):
         batch = ids[offset:offset + 400]
         markers = ",".join("?" for _ in batch)
-        scope = f"""request_id IN ({markers}) AND session_id IN (?, 'mcp:default', 'chatgpt-dot')
+        scope = f"""request_id IN ({markers})
+                    AND (session_id IN (?, 'mcp:default', 'chatgpt-dot')
+                         OR session_id LIKE 'mcp-sid:%'
+                         OR session_id LIKE 'chatgpt-dot:%')
                     AND request_model GLOB 'webai2pc-mcp/*' AND data_source = 'proxy'
                     AND ((provider_id='openai-official' AND provider_type='chatgpt_dot' AND app_type='codex')
                       OR (provider_id='gemini-official' AND provider_type='gemini_web' AND app_type='gemini'))"""
@@ -727,6 +751,11 @@ def _retire_cc_switch_calls(conn: sqlite3.Connection, request_ids: List[str], se
 
 def _int_or_default(value: Any, default: int) -> int:
     return default if value is None or value == "" else int(value)
+
+
+def _is_anonymous_or_transport_session(session_key: str) -> bool:
+    sk = str(session_key or "").strip().lower()
+    return sk in ANONYMOUS_SESSION_KEYS or sk == "gemini-web:new" or sk.startswith("mcp-sid:")
 
 
 def record_mcp_call(
@@ -742,10 +771,11 @@ def record_mcp_call(
     duration_ms: float = 0.0,
     client_platform: str = "",
     user_agent: str = "",
+    recorded_ts: Optional[float] = None,
 ) -> None:
     """Record a single MCP tool execution into local SQLite and real-time sync to CC Switch."""
     try:
-        now = time.time()
+        now = float(recorded_ts) if recorded_ts is not None else time.time()
         session_key = _normalize_session_key(session_hint or caller)
         is_chatgpt_dot = (
             _is_chatgpt_dot_identifier(caller)
@@ -754,8 +784,9 @@ def record_mcp_call(
         )
         if is_chatgpt_dot and session_key == "mcp:default":
             session_key = "chatgpt-dot"
-        arg_bytes, arg_tokens = estimate_payload_size_and_tokens(args)
-        result_bytes, result_tokens = estimate_payload_size_and_tokens(result)
+        # Tool arguments are model-generated text output; never collapse Base64 args to 258-token images.
+        arg_bytes, arg_tokens = estimate_payload_size_and_tokens(args, strip_media=False)
+        result_bytes, result_tokens = estimate_payload_size_and_tokens(result, strip_media=True)
         settings = get_usage_settings(state_root)
         default_model = (
             str(settings.get("default_chatgpt_dot_model") or DEFAULT_CHATGPT_DOT_MODEL)
@@ -778,11 +809,12 @@ def record_mcp_call(
                     "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
                 ).fetchone()
                 model_used = str(row["model"] or default_model) if row is not None else default_model
-                is_anon_bucket = session_key in ANONYMOUS_SESSION_KEYS
+                is_anon_bucket = _is_anonymous_or_transport_session(session_key)
                 ctx_cap = ANONYMOUS_MAX_CONTEXT_TOKENS if is_anon_bucket else MAX_CONTEXT_TOKENS
                 call_duration_sec = max(0.0, float(duration_ms or 0.0)) / 1000.0
                 call_start_ts = max(0.0, now - call_duration_sec)
 
+                step_reasoning = 0
                 if row is None:
                     step_uncached_in = sys_overhead + schema_overhead + result_tokens
                     step_cache_read = 0
@@ -793,7 +825,7 @@ def record_mcp_call(
                     prev_ts = float(row["updated_at"] or 0.0)
                     effective_dt = max(0.0, call_start_ts - prev_ts)
 
-                    # Reset anonymous shared buckets (mcp:default / chatgpt-dot) after idle gaps
+                    # Reset anonymous shared buckets (mcp:default / chatgpt-dot / mcp-sid:*) after idle gaps
                     # so separate chats never snowball stale context into full-price uncached input.
                     if is_anon_bucket and effective_dt > ANONYMOUS_SESSION_IDLE_RESET_SEC:
                         prev_ctx = 0
@@ -820,33 +852,24 @@ def record_mcp_call(
                         new_ctx = min(ctx_cap, prev_ctx + result_tokens + arg_tokens)
                         turn_inc = 1
 
+                    # Pure-MCP fallback: estimate implicit thinking/reasoning output tokens across
+                    # active inter-step pauses (superseded automatically if browser turn telemetry arrives).
+                    if (
+                        turn_inc == 1
+                        and (sys_overhead > 0 or schema_overhead > 0)
+                        and MCP_IMPLICIT_REASONING_MIN_DT_SEC <= effective_dt <= MCP_IMPLICIT_REASONING_MAX_DT_SEC
+                    ):
+                        step_reasoning = min(
+                            MCP_IMPLICIT_REASONING_CAP_TOKENS,
+                            max(0, int(round((effective_dt - 1.5) * MCP_IMPLICIT_REASONING_TOK_PER_SEC))),
+                        )
+
+                step_out = max(1, arg_tokens + step_reasoning)
                 pricing_model, _, _, _, step_cost = _compute_cost_usd(
                     cc_db, model_used, settings, step_uncached_in, step_out, step_cache_read
                 )
                 step_cost_str = _format_decimal(step_cost)
-
-                # Real-time write-through to CC Switch ("跑一条写一条")
                 synced = False
-                if settings.get("cc_switch_sync_enabled") and cc_db.exists():
-                    synced, synced_pm, synced_cost = _sync_record_to_cc_switch(
-                        cc_db,
-                        request_id=cc_req_id,
-                        model=model_used,
-                        request_model=f"webai2pc-mcp/{str(base_name or tool_name or 'tool')[:48]}",
-                        session_id=session_key,
-                        input_tokens=step_uncached_in,
-                        output_tokens=step_out,
-                        cache_read_tokens=step_cache_read,
-                        latency_ms=int(round(duration_ms or 0)),
-                        first_token_ms=None,
-                        status_code=500 if is_error else 200,
-                        created_at=int(now),
-                        settings=settings,
-                    )
-                    if synced_pm:
-                        pricing_model = synced_pm
-                    if synced:
-                        step_cost_str = synced_cost
 
                 conn.execute(
                     """
@@ -954,6 +977,76 @@ def record_mcp_call(
                 conn.commit()
             finally:
                 conn.close()
+
+        # Real-time write-through to CC Switch outside _DB_LOCK / local transaction
+        # so external DB lock contention never stalls local SQLite or Studio routes.
+        if settings.get("cc_switch_sync_enabled") and cc_db.exists():
+            with _CC_SYNC_LOCK:
+                still_pending = False
+                with _DB_LOCK:
+                    c_chk = _open_usage_db(state_root)
+                    try:
+                        r_chk = c_chk.execute(
+                            "SELECT ingested_turn_id FROM mcp_tool_calls WHERE cc_request_id = ?",
+                            (cc_req_id,),
+                        ).fetchone()
+                        still_pending = r_chk is not None and not str(r_chk["ingested_turn_id"] or "")
+                    finally:
+                        c_chk.close()
+                if still_pending:
+                    synced, synced_pm, synced_cost = _sync_record_to_cc_switch(
+                        cc_db,
+                        request_id=cc_req_id,
+                        model=model_used,
+                        request_model=f"webai2pc-mcp/{str(base_name or tool_name or 'tool')[:48]}",
+                        session_id=session_key,
+                        input_tokens=step_uncached_in,
+                        output_tokens=step_out,
+                        cache_read_tokens=step_cache_read,
+                        latency_ms=int(round(duration_ms or 0)),
+                        first_token_ms=None,
+                        status_code=500 if is_error else 200,
+                        created_at=int(now),
+                        settings=settings,
+                    )
+                    if synced:
+                        retire_raced = False
+                        with _DB_LOCK:
+                            c_upd = _open_usage_db(state_root)
+                            try:
+                                c_upd.execute("BEGIN IMMEDIATE")
+                                r_now = c_upd.execute(
+                                    "SELECT id, ingested_turn_id, step_cost_usd FROM mcp_tool_calls WHERE cc_request_id = ?",
+                                    (cc_req_id,),
+                                ).fetchone()
+                                if r_now is None or str(r_now["ingested_turn_id"] or ""):
+                                    retire_raced = True
+                                else:
+                                    cost_delta = _parse_decimal(synced_cost) - _parse_decimal(r_now["step_cost_usd"])
+                                    c_upd.execute(
+                                        "UPDATE mcp_tool_calls SET cc_switch_synced = 1, step_cost_usd = ? WHERE id = ?",
+                                        (synced_cost, int(r_now["id"])),
+                                    )
+                                    s_row = c_upd.execute(
+                                        "SELECT total_cost_usd FROM task_sessions WHERE session_key = ?",
+                                        (session_key,),
+                                    ).fetchone()
+                                    if s_row is not None:
+                                        adj_cost = max(Decimal(0), _parse_decimal(s_row["total_cost_usd"]) + cost_delta)
+                                        c_upd.execute(
+                                            "UPDATE task_sessions SET cc_switch_synced = 1, pricing_model = COALESCE(NULLIF(?, ''), pricing_model), total_cost_usd = ? WHERE session_key = ?",
+                                            (synced_pm or "", _format_decimal(adj_cost), session_key),
+                                        )
+                                c_upd.commit()
+                            finally:
+                                c_upd.close()
+                        if retire_raced:
+                            try:
+                                with closing(sqlite3.connect(str(cc_db), timeout=3.0)) as ext_conn:
+                                    with ext_conn:
+                                        _retire_cc_switch_calls(ext_conn, [cc_req_id], session_key)
+                            except Exception:
+                                pass
     except Exception:
         return
 
@@ -1053,6 +1146,10 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
     schema_overhead = _int_or_default(settings.get("mcp_schema_tokens"), DEFAULT_MCP_SCHEMA_TOKENS)
     cc_db = Path(str(settings.get("cc_switch_db_path") or _default_cc_switch_db_path()))
 
+    class _WaitForExistingSync(Exception):
+        pass
+
+    existing_wait_receipt: Optional[Dict[str, Any]] = None
     with _DB_LOCK:
         conn = _open_usage_db(state_root)
         try:
@@ -1065,42 +1162,52 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                         existing["ingest_signature"] and existing["ingest_signature"] != signature
                     ):
                         return {"ok": False, "error": "request_id already used for different telemetry"}
+                    existing_dict = dict(existing)
                     counts = conn.execute(
                         "SELECT SUM(arg_tokens), SUM(result_tokens) FROM mcp_tool_calls "
                         "WHERE ingested_turn_id = ? AND ingested_turn_id != ''",
                         (turn_id,),
                     ).fetchone()
-                    return {
-                        "ok": True, **{key: existing[key] for key in (
+                    existing_mcp_arg = int(counts[0] or 0)
+                    existing_mcp_res = int(counts[1] or 0)
+                    need_wait_sync = bool(settings.get("cc_switch_sync_enabled")) and not bool(existing_dict["cc_switch_synced"])
+                    receipt = {
+                        "ok": True, **{key: existing_dict[key] for key in (
                             "request_id", "session_key", "account_label", "model", "pricing_model", "input_tokens",
                             "cache_read_tokens", "output_tokens", "reasoning_tokens", "tps", "total_cost_usd",
                         )},
-                        "mcp_calls_merged": existing["mcp_calls"],
-                        "mcp_arg_tokens": int(counts[0] or 0), "mcp_result_tokens": int(counts[1] or 0),
-                        "cc_switch_synced": bool(existing["cc_switch_synced"]),
+                        "mcp_calls_merged": existing_dict["mcp_calls"],
+                        "mcp_arg_tokens": existing_mcp_arg, "mcp_result_tokens": existing_mcp_res,
+                        "cc_switch_synced": bool(existing_dict["cc_switch_synced"]),
                     }
-            anon_fallback = (
-                "chatgpt-dot"
-                if (_is_chatgpt_dot_identifier(session_key) or _is_chatgpt_dot_identifier(model))
-                else "mcp:default"
-            )
+                    if not need_wait_sync:
+                        return receipt
+                    existing_wait_receipt = receipt
+                    raise _WaitForExistingSync()
+            is_dot_turn = _is_chatgpt_dot_identifier(session_key) or _is_chatgpt_dot_identifier(model)
+            anon_fallback = "chatgpt-dot" if is_dot_turn else "mcp:default"
+            transport_like = "chatgpt-dot:%" if is_dot_turn else "mcp-sid:%"
             mcp_rows = conn.execute(
                 """
                 SELECT * FROM mcp_tool_calls
                 WHERE ingested_turn_id = ''
                   AND ts >= ? AND ts <= ?
-                  AND (session_key = ? OR session_key = ?)
+                  AND (session_key = ? OR session_key = ? OR session_key LIKE ?)
                 ORDER BY ts ASC
                 """,
-                (turn_start - 3.0, turn_end + 3.0, session_key, anon_fallback),
+                (turn_start - 3.0, turn_end + 3.0, session_key, anon_fallback, transport_like),
             ).fetchall()
 
             _remove_provisional_steps(conn, mcp_rows)
             prev_row = conn.execute(
                 "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
             ).fetchone()
-            prev_ctx = min(MAX_CONTEXT_TOKENS, int(prev_row["cumulative_context_tokens"] or 0)) if prev_row else 0
+            is_anon_turn = _is_anonymous_or_transport_session(session_key)
+            turn_ctx_cap = ANONYMOUS_MAX_CONTEXT_TOKENS if is_anon_turn else MAX_CONTEXT_TOKENS
+            prev_ctx = min(turn_ctx_cap, int(prev_row["cumulative_context_tokens"] or 0)) if prev_row else 0
             prev_ts = float(prev_row["updated_at"] or 0.0) if prev_row else 0.0
+            if is_anon_turn and prev_ctx > 0 and (turn_start - prev_ts) > ANONYMOUS_SESSION_IDLE_RESET_SEC:
+                prev_ctx = 0
 
             running_ctx = prev_ctx if prev_ctx > 0 else (sys_overhead + schema_overhead)
             fresh_user = max(1, prompt_tokens + attachment_tokens)
@@ -1112,7 +1219,7 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                 turn_uncached_in += fresh_user
             else:
                 turn_uncached_in += running_ctx + fresh_user
-            running_ctx = min(MAX_CONTEXT_TOKENS, running_ctx + fresh_user)
+            running_ctx = min(turn_ctx_cap, running_ctx + fresh_user)
 
             mcp_arg_sum = 0
             mcp_res_sum = 0
@@ -1120,6 +1227,7 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
             mcp_ids: List[int] = []
             provisional_cc_ids: List[str] = []
             last_mcp_ts: Optional[float] = None
+            prev_step_ts: float = turn_start
             for r in mcp_rows:
                 mcp_ids.append(int(r["id"]))
                 if int(r["cc_switch_synced"] or 0) and str(r["cc_request_id"] or "").strip():
@@ -1133,18 +1241,20 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                 if int(r["is_error"] or 0):
                     mcp_err_sum += 1
                 is_burst = last_mcp_ts is not None and (r_start_ts - last_mcp_ts) <= PARALLEL_BURST_WINDOW_SEC
+                step_dt = max(0.0, r_start_ts - prev_step_ts)
                 if is_burst:
                     turn_uncached_in += max(1, r_tok)
-                elif running_ctx >= CACHE_MIN_TOKENS:
+                elif running_ctx >= CACHE_MIN_TOKENS and step_dt <= CACHE_TTL_SEC:
                     turn_cache_read += running_ctx
                     turn_uncached_in += max(1, r_tok)
                 else:
                     turn_uncached_in += running_ctx + max(1, r_tok)
-                running_ctx = min(MAX_CONTEXT_TOKENS, running_ctx + a_tok + r_tok)
+                running_ctx = min(turn_ctx_cap, running_ctx + a_tok + r_tok)
                 last_mcp_ts = r_ts
+                prev_step_ts = r_ts
 
             turn_output = max(1, visible_output_tokens + thought_tokens + mcp_arg_sum)
-            running_ctx = min(MAX_CONTEXT_TOKENS, running_ctx + visible_output_tokens)
+            running_ctx = min(turn_ctx_cap, running_ctx + visible_output_tokens)
 
             gen_ms = max(200, latency_ms - (first_token_ms or 0))
             tps = round(turn_output / (gen_ms / 1000.0), 1) if latency_ms > 0 else 0.0
@@ -1161,28 +1271,6 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                 cc_db, model, settings, turn_uncached_in, turn_output, turn_cache_read
             )
             turn_cost_str = _format_decimal(turn_cost)
-
-            if settings.get("cc_switch_sync_enabled"):
-                synced, synced_pm, synced_cost = _sync_record_to_cc_switch(
-                    cc_db,
-                    request_id=turn_id,
-                    model=model,
-                    request_model=f"webai2pc-task/{model}",
-                    session_id=session_key,
-                    input_tokens=turn_uncached_in,
-                    output_tokens=turn_output,
-                    cache_read_tokens=turn_cache_read,
-                    latency_ms=latency_ms,
-                    first_token_ms=first_token_ms,
-                    status_code=status_code,
-                    created_at=created_at,
-                    settings=settings,
-                    provisional_ids=provisional_cc_ids,
-                )
-                if synced_pm:
-                    pricing_model = synced_pm
-                if synced:
-                    turn_cost_str = synced_cost
 
             conn.execute(
                 """
@@ -1303,8 +1391,70 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                     ),
                 )
             conn.commit()
+        except _WaitForExistingSync:
+            conn.rollback()
         finally:
             conn.close()
+
+    if existing_wait_receipt is not None:
+        with _CC_SYNC_LOCK:
+            pass
+        with _DB_LOCK:
+            c_ref = _open_usage_db(state_root)
+            try:
+                ref = c_ref.execute("SELECT * FROM task_turns WHERE request_id = ?", (turn_id,)).fetchone()
+                if ref is not None:
+                    existing_wait_receipt["pricing_model"] = ref["pricing_model"]
+                    existing_wait_receipt["total_cost_usd"] = ref["total_cost_usd"]
+                    existing_wait_receipt["cc_switch_synced"] = bool(ref["cc_switch_synced"])
+            finally:
+                c_ref.close()
+        return existing_wait_receipt
+
+    if settings.get("cc_switch_sync_enabled"):
+        with _CC_SYNC_LOCK:
+            synced, synced_pm, synced_cost = _sync_record_to_cc_switch(
+                cc_db,
+                request_id=turn_id,
+                model=model,
+                request_model=f"webai2pc-task/{model}",
+                session_id=session_key,
+                input_tokens=turn_uncached_in,
+                output_tokens=turn_output,
+                cache_read_tokens=turn_cache_read,
+                latency_ms=latency_ms,
+                first_token_ms=first_token_ms,
+                status_code=status_code,
+                created_at=created_at,
+                settings=settings,
+                provisional_ids=provisional_cc_ids,
+            )
+            if synced_pm:
+                pricing_model = synced_pm
+            if synced:
+                cost_delta = _parse_decimal(synced_cost) - _parse_decimal(turn_cost_str)
+                turn_cost_str = synced_cost
+                with _DB_LOCK:
+                    c_upd = _open_usage_db(state_root)
+                    try:
+                        c_upd.execute("BEGIN IMMEDIATE")
+                        c_upd.execute(
+                            "UPDATE task_turns SET cc_switch_synced = 1, pricing_model = ?, total_cost_usd = ? WHERE request_id = ?",
+                            (pricing_model, turn_cost_str, turn_id),
+                        )
+                        s_row = c_upd.execute(
+                            "SELECT total_cost_usd FROM task_sessions WHERE session_key = ?",
+                            (session_key,),
+                        ).fetchone()
+                        if s_row is not None:
+                            adj_cost = max(Decimal(0), _parse_decimal(s_row["total_cost_usd"]) + cost_delta)
+                            c_upd.execute(
+                                "UPDATE task_sessions SET cc_switch_synced = 1, pricing_model = ?, total_cost_usd = ? WHERE session_key = ?",
+                                (pricing_model, _format_decimal(adj_cost), session_key),
+                            )
+                        c_upd.commit()
+                    finally:
+                        c_upd.close()
 
     return {
         "ok": True,
@@ -1335,93 +1485,124 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
 
     synced_count = 0
     default_model = str(settings.get("default_model") or DEFAULT_MODEL)
+    sess_models: Dict[str, str] = {}
+    call_rows: List[Dict[str, Any]] = []
+    pending: List[Dict[str, Any]] = []
+    staged: Dict[str, List[str]] = {}
     with _DB_LOCK:
         conn = _open_usage_db(state_root)
         try:
-            # Serialize each local claim with live ingestion (including other processes).
-            conn.execute("BEGIN IMMEDIATE")
             sess_models = {
                 str(r["session_key"]): str(r["model"] or default_model)
                 for r in conn.execute("SELECT session_key, model FROM task_sessions").fetchall()
             }
-            call_rows = conn.execute(
-                """
-                SELECT id, ts, session_key, tool_name, base_name,
-                       arg_tokens, result_tokens, is_error, duration_ms,
-                       step_input_tokens, step_cache_read_tokens, step_output_tokens,
-                       cc_request_id
-                FROM mcp_tool_calls
-                WHERE cc_switch_synced = 0 AND ingested_turn_id = ''
-                ORDER BY ts ASC
-                LIMIT 500
-                """
-            ).fetchall()
-            touched_sessions: set = set()
-            pending = conn.execute(
-                "SELECT * FROM task_turns WHERE cc_switch_synced=0 ORDER BY id LIMIT 500"
-            ).fetchall()
+            call_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, ts, session_key, tool_name, base_name,
+                           arg_tokens, result_tokens, is_error, duration_ms,
+                           step_input_tokens, step_cache_read_tokens, step_output_tokens,
+                           cc_request_id
+                    FROM mcp_tool_calls
+                    WHERE cc_switch_synced = 0 AND ingested_turn_id = ''
+                    ORDER BY ts ASC
+                    LIMIT 500
+                    """
+                ).fetchall()
+            ]
+            pending = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM task_turns WHERE cc_switch_synced=0 ORDER BY id LIMIT 500"
+                ).fetchall()
+            ]
             if pending:
-                # One bounded lookup rather than rescanning all historical calls for each turn.
                 ids = [r["request_id"] for r in pending]
                 markers = ",".join("?" for _ in ids)
-                staged: Dict[str, List[str]] = {}
                 for rid, cid in conn.execute(
                     f"""SELECT ingested_turn_id, cc_request_id FROM mcp_tool_calls
-                        WHERE ingested_turn_id IN ({markers}) AND cc_switch_synced=1""", ids
+                        WHERE ingested_turn_id IN ({markers}) AND cc_switch_synced=1""",
+                    ids,
                 ):
                     if cid:
                         staged.setdefault(rid, []).append(cid)
-                for turn in pending:
-                    rid, sid, model = turn["request_id"], turn["session_key"], turn["model"]
-                    ok, _, _ = _sync_record_to_cc_switch(
-                        cc_db, request_id=rid, model=model, request_model=f"webai2pc-task/{model}",
-                        session_id=sid, input_tokens=turn["input_tokens"], output_tokens=turn["output_tokens"],
-                        cache_read_tokens=turn["cache_read_tokens"], latency_ms=turn["latency_ms"],
-                        first_token_ms=turn["first_token_ms"], status_code=turn["status_code"],
-                        created_at=int(turn["cc_created_at"] if turn["cc_created_at"] is not None else turn["ts"]),
-                        settings=settings, provisional_ids=staged.get(rid),
-                    )
-                    if ok:
-                        conn.execute("UPDATE task_turns SET cc_switch_synced=1 WHERE id=?", (turn["id"],))
-                        touched_sessions.add(sid)
-                        synced_count += 1
-            for row in call_rows:
-                sid = str(row["session_key"])
-                model = sess_models.get(sid, default_model)
-                req_id = str(row["cc_request_id"] or "").strip() or f"webai2pc-call:{row['id']}:{int(row['ts'] or time.time())}"
-                in_tok = int(row["step_input_tokens"] or 0) or max(1, int(row["result_tokens"] or 0))
-                cr_tok = int(row["step_cache_read_tokens"] or 0)
-                out_tok = int(row["step_output_tokens"] or 0) or max(1, int(row["arg_tokens"] or 0))
-                ok, _pm, cost_s = _sync_record_to_cc_switch(
-                    cc_db,
-                    request_id=req_id,
-                    model=model,
-                    request_model=f"webai2pc-mcp/{str(row['base_name'] or row['tool_name'] or 'tool')[:48]}",
-                    session_id=sid,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cache_read_tokens=cr_tok,
-                    latency_ms=int(round(float(row["duration_ms"] or 0))),
-                    first_token_ms=None,
-                    status_code=500 if int(row["is_error"] or 0) else 200,
-                    created_at=int(row["ts"] or time.time()),
-                    settings=settings,
-                )
-                if ok:
-                    synced_count += 1
-                    touched_sessions.add(sid)
-                    conn.execute(
-                        "UPDATE mcp_tool_calls SET cc_switch_synced = 1, cc_request_id = ?, step_cost_usd = ? WHERE id = ?",
-                        (req_id, cost_s, int(row["id"])),
-                    )
-            for sid in touched_sessions:
-                conn.execute(
-                    "UPDATE task_sessions SET cc_switch_synced = 1 WHERE session_key = ?",
-                    (sid,),
-                )
-            conn.commit()
         finally:
             conn.close()
+
+    synced_turn_ids: List[int] = []
+    synced_calls: List[Tuple[int, str, str]] = []
+    touched_sessions: set = set()
+    with _CC_SYNC_LOCK:
+        for turn in pending:
+            rid, sid, model = turn["request_id"], turn["session_key"], turn["model"]
+            ok, _, _ = _sync_record_to_cc_switch(
+                cc_db,
+                request_id=rid,
+                model=model,
+                request_model=f"webai2pc-task/{model}",
+                session_id=sid,
+                input_tokens=turn["input_tokens"],
+                output_tokens=turn["output_tokens"],
+                cache_read_tokens=turn["cache_read_tokens"],
+                latency_ms=turn["latency_ms"],
+                first_token_ms=turn["first_token_ms"],
+                status_code=turn["status_code"],
+                created_at=int(turn["cc_created_at"] if turn["cc_created_at"] is not None else turn["ts"]),
+                settings=settings,
+                provisional_ids=staged.get(rid),
+            )
+            if ok:
+                synced_turn_ids.append(int(turn["id"]))
+                touched_sessions.add(sid)
+                synced_count += 1
+        for row in call_rows:
+            sid = str(row["session_key"])
+            model = sess_models.get(sid, default_model)
+            req_id = str(row["cc_request_id"] or "").strip() or f"webai2pc-call:{row['id']}:{int(row['ts'] or time.time())}"
+            in_tok = int(row["step_input_tokens"] or 0) or max(1, int(row["result_tokens"] or 0))
+            cr_tok = int(row["step_cache_read_tokens"] or 0)
+            out_tok = int(row["step_output_tokens"] or 0) or max(1, int(row["arg_tokens"] or 0))
+            ok, _pm, cost_s = _sync_record_to_cc_switch(
+                cc_db,
+                request_id=req_id,
+                model=model,
+                request_model=f"webai2pc-mcp/{str(row['base_name'] or row['tool_name'] or 'tool')[:48]}",
+                session_id=sid,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cache_read_tokens=cr_tok,
+                latency_ms=int(round(float(row["duration_ms"] or 0))),
+                first_token_ms=None,
+                status_code=500 if int(row["is_error"] or 0) else 200,
+                created_at=int(row["ts"] or time.time()),
+                settings=settings,
+            )
+            if ok:
+                synced_count += 1
+                touched_sessions.add(sid)
+                synced_calls.append((int(row["id"]), req_id, cost_s))
+
+    if synced_turn_ids or synced_calls:
+        with _DB_LOCK:
+            conn = _open_usage_db(state_root)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for tid in synced_turn_ids:
+                    conn.execute("UPDATE task_turns SET cc_switch_synced=1 WHERE id=?", (tid,))
+                for cid, req_id, cost_s in synced_calls:
+                    conn.execute(
+                        "UPDATE mcp_tool_calls SET cc_switch_synced = 1, cc_request_id = ?, step_cost_usd = ? WHERE id = ? AND ingested_turn_id = ''",
+                        (req_id, cost_s, cid),
+                    )
+                for sid in touched_sessions:
+                    conn.execute(
+                        "UPDATE task_sessions SET cc_switch_synced = 1 WHERE session_key = ?",
+                        (sid,),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
     failed_count = len(pending) + len(call_rows) - synced_count
     if failed_count:
         return {"ok": False, "synced_count": synced_count,
@@ -1697,6 +1878,7 @@ def get_usage_overview(
     total_tokens = tot_in + tot_cr + tot_out
     total_input_incl_cache = tot_in + tot_cr
     input_share_pct = round((total_input_incl_cache / total_tokens) * 100.0, 1) if total_tokens > 0 else 0.0
+    uncached_input_share_pct = round((tot_in / total_tokens) * 100.0, 1) if total_tokens > 0 else 0.0
     output_share_pct = round((tot_out / total_tokens) * 100.0, 1) if total_tokens > 0 else 0.0
     cache_hit_rate = round((tot_cr / total_input_incl_cache) * 100.0, 1) if total_input_incl_cache > 0 else 0.0
 
@@ -1826,11 +2008,13 @@ def get_usage_overview(
             "success_rate": success_rate,
             "avg_latency_ms": avg_latency_ms,
             "total_tokens": total_tokens,
+            "total_input_tokens": total_input_incl_cache,
             "input_tokens": tot_in,
             "cache_read_tokens": tot_cr,
             "output_tokens": tot_out,
             "reasoning_tokens": tot_reason,
             "input_share_pct": input_share_pct,
+            "uncached_input_share_pct": uncached_input_share_pct,
             "output_share_pct": output_share_pct,
             "cache_hit_rate": cache_hit_rate,
             "mcp_arg_tokens": tot_mcp_arg,
@@ -1841,7 +2025,10 @@ def get_usage_overview(
         "accounts": accounts_list,
         "top_tools": top_tools[:20],
         "realtime": [
-            {k: v for k, v in r.items() if not k.startswith("_")}
+            {
+                **{k: v for k, v in r.items() if not k.startswith("_")},
+                "ingested": bool(r.get("_ingested")),
+            }
             for r in realtime_rows[:limit_calls]
         ],
         "sessions": filtered_sessions[:limit_sessions],
@@ -1857,11 +2044,13 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
         if for_ferdium
         else (
             "// ==UserScript==\n"
-            "// @name         WebAI2PC Gemini Task Usage Tracker\n"
+            "// @name         WebAI2PC Gemini & ChatGPT Dot Usage Tracker\n"
             "// @namespace    local.webai2pc.task-usage-tracker\n"
-            "// @version      1.1.0\n"
-            "// @description  Captures Gemini Task (v1/processSession + account + TTFT/TPS + spark-thinking-steps) and merges with WebAI2PC MCP payloads.\n"
+            "// @version      1.2.0\n"
+            "// @description  Captures Gemini Task & ChatGPT Dot turns (account + TTFT/TPS + thinking) and merges with WebAI2PC MCP payloads.\n"
             "// @match        *://gemini.google.com/*\n"
+            "// @match        *://chatgpt.com/*\n"
+            "// @match        *://chat.openai.com/*\n"
             "// @run-at       document-start\n"
             "// @grant        GM_xmlhttpRequest\n"
             "// @grant        unsafeWindow\n"
@@ -1874,13 +2063,18 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
 (function initWebAI2PCTaskTracker(ferdiumCfg) {
   'use strict';
   if (typeof window === 'undefined') return;
-  if (!/gemini\.google\.com$/i.test(String(location.hostname || ''))) return;
+  var host = String(location.hostname || '');
+  var isGemini = /(?:^|\.)gemini\.google\.com$/i.test(host);
+  var isChatGPT = /(?:^|\.)(?:chatgpt\.com|chat\.openai\.com)$/i.test(host);
+  if (!isGemini && !isChatGPT) return;
   var targetWin = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
   if (targetWin.__webai2pcTaskTrackerInstalled) return;
   targetWin.__webai2pcTaskTrackerInstalled = true;
 
   var INGEST_URL = '__STUDIO_ORIGIN__/api/studio/usage/ingest';
-  var SOURCE_TAG = '__SOURCE_TAG__';
+  var SOURCE_TAG = isChatGPT
+    ? ('__SOURCE_TAG__' === 'ferdium_task' ? 'ferdium_chatgpt_dot' : 'chatgpt_dot_web')
+    : '__SOURCE_TAG__';
   var FERDIUM_SERVICE_NAME = (ferdiumCfg && ferdiumCfg.name) ? String(ferdiumCfg.name).trim() : '';
   var MODEL_LABEL_MAP = [
     [/argon/i, 'gemini-4-argon'],
@@ -1893,8 +2087,18 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     [/thinking|pro|推理|思考/i, 'gemini-4-neon'],
     [/flash|fast|快速/i, 'gemini-4-hydrogen']
   ];
+  var CHATGPT_MODEL_MAP = [
+    [/6\.2[\s-]*astra/i, 'gpt-6.2-astra'],
+    [/6\.2[\s-]*sol/i, 'gpt-6.2-sol'],
+    [/6[\s-]*astra/i, 'gpt-6-astra'],
+    [/6\.1[\s-]*terra/i, 'gpt-6.1-terra'],
+    [/6\.1[\s-]*sol/i, 'gpt-6.1-sol'],
+    [/6[\s-]*sol/i, 'gpt-6-sol'],
+    [/6[\s-]*luna|mini/i, 'gpt-6-luna']
+  ];
 
   var detectedModelFromStream = '';
+  var lastKnownSessionId = '';
   var activeTurn = null;
   var settleTimer = null;
 
@@ -1905,19 +2109,34 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     var cjk = (s.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []).length;
     var digits = (s.match(/\d/g) || []).length;
     var rest = Math.max(0, s.length - cjk - digits);
-    return Math.max(1, Math.round(cjk * 0.68 + digits * 1.0 + rest / 3.8));
+    return Math.max(1, Math.round(cjk * 0.78 + digits * 1.0 + rest / 3.4));
   }
 
   function getSessionId() {
-    var m = String(location.pathname || '').match(/\/app\/([a-zA-Z0-9_-]+)/);
-    return m ? ('gemini-web:' + m[1]) : 'gemini-web:new';
+    var path = String(location.pathname || '');
+    var sid = '';
+    if (isChatGPT) {
+      var cm = path.match(/\/c\/([a-zA-Z0-9_-]+)/);
+      sid = cm ? ('chatgpt-dot:' + cm[1]) : 'chatgpt-dot:new';
+    } else {
+      var m = path.match(/\/app\/([a-zA-Z0-9_-]+)/);
+      sid = m ? ('gemini-web:' + m[1]) : 'gemini-web:new';
+    }
+    if (lastKnownSessionId && lastKnownSessionId !== sid) {
+      detectedModelFromStream = '';
+    }
+    lastKnownSessionId = sid;
+    return sid;
   }
 
   function detectAccountLabel() {
     try {
-      var els = document.querySelectorAll('a[aria-label*="@"], button[aria-label*="@"], [aria-label*="Google"]');
+      var sel = isChatGPT
+        ? '[data-testid="profile-button"], button[aria-label*="@"], a[aria-label*="@"]'
+        : 'a[aria-label*="@"], button[aria-label*="@"], [aria-label*="Google"]';
+      var els = document.querySelectorAll(sel);
       for (var i = 0; i < els.length; i++) {
-        var lbl = String(els[i].getAttribute('aria-label') || '');
+        var lbl = String(els[i].getAttribute('aria-label') || els[i].textContent || '');
         var em = lbl.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
         if (em && em[0]) {
           return FERDIUM_SERVICE_NAME ? (em[0] + ' (' + FERDIUM_SERVICE_NAME + ')') : em[0];
@@ -1925,24 +2144,59 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
       }
     } catch (_) {}
     if (FERDIUM_SERVICE_NAME) return FERDIUM_SERVICE_NAME;
+    if (isChatGPT) return SOURCE_TAG === 'ferdium_chatgpt_dot' ? 'Ferdium ChatGPT Dot' : 'ChatGPT Dot';
     return SOURCE_TAG === 'ferdium_task' ? 'Ferdium Gemini' : 'Chrome Gemini';
   }
 
   function detectModel() {
     if (detectedModelFromStream) return detectedModelFromStream;
     try {
+      if (isChatGPT) {
+        var cel = document.querySelector('[data-testid="model-switcher-dropdown-button"], button[aria-label*="Model" i]');
+        var ctxt = cel ? (cel.textContent || '').trim() : '';
+        for (var ci = 0; ci < CHATGPT_MODEL_MAP.length; ci++) {
+          if (CHATGPT_MODEL_MAP[ci][0].test(ctxt)) return CHATGPT_MODEL_MAP[ci][1];
+        }
+        return 'gpt-6.2-astra';
+      }
       var el = document.querySelector('bard-mode-switcher button, [data-test-id="bard-mode-menu-button"], .logo-pill-label-container');
       var txt = el ? (el.textContent || '').trim() : '';
       for (var i = 0; i < MODEL_LABEL_MAP.length; i++) {
         if (MODEL_LABEL_MAP[i][0].test(txt)) return MODEL_LABEL_MAP[i][1];
       }
     } catch (_) {}
-    return 'gemini-4-neon';
+    return isChatGPT ? 'gpt-6.2-astra' : 'gemini-4-neon';
+  }
+
+  function getUserNodes() {
+    return document.querySelectorAll(isChatGPT ? '[data-message-author-role="user"]' : 'user-query');
+  }
+
+  function getRespNodes() {
+    return document.querySelectorAll(isChatGPT ? '[data-message-author-role="assistant"]' : 'model-response');
+  }
+
+  function extractMsgEl(respNode) {
+    if (!respNode) return null;
+    return isChatGPT
+      ? (respNode.querySelector('.markdown, .prose') || respNode)
+      : (respNode.querySelector('message-content, .markdown') || respNode);
+  }
+
+  function extractStepsText(respNode) {
+    if (!respNode) return '';
+    var el = isChatGPT
+      ? respNode.querySelector('[data-testid*="thought"], [class*="thought"], details')
+      : respNode.querySelector('spark-thinking-steps');
+    return el ? (el.textContent || '').trim() : '';
   }
 
   function isGenerating() {
     try {
-      var els = document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-icon, mat-icon[fonticon="stop"]');
+      var sel = isChatGPT
+        ? 'button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+        : 'button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-icon, mat-icon[fonticon="stop"]';
+      var els = document.querySelectorAll(sel);
       for (var i = 0; i < els.length; i++) {
         if (els[i].offsetParent !== null) return true;
       }
@@ -2022,13 +2276,15 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
       settleTimer = null;
     }
 
-    var respNodes = document.querySelectorAll('model-response');
+    var respNodes = getRespNodes();
     var lastResp = respNodes.length ? respNodes[respNodes.length - 1] : null;
-    var msgEl = lastResp ? (lastResp.querySelector('message-content, .markdown') || lastResp) : null;
+    if (!lastResp || lastResp === turn.prevLastResp || lastResp.__webai2pcFinalized) return;
+    var msgEl = extractMsgEl(lastResp);
     var visibleText = msgEl ? (msgEl.innerText || '').trim() : '';
-    var stepsEl = lastResp ? lastResp.querySelector('spark-thinking-steps') : null;
-    var stepsText = stepsEl ? (stepsEl.textContent || '').trim() : '';
+    var stepsText = extractStepsText(lastResp);
     if (!visibleText && !stepsText) return;
+    lastResp.__webai2pcFinalized = true;
+    lastResp.__webai2pcReqId = turn.requestId;
 
     var nowMs = Date.now();
     var latencyMs = Math.max(100, nowMs - turn.startMs);
@@ -2036,7 +2292,7 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     var visibleTokens = estimateTokens(visibleText);
     var thoughtTokens = stepsText ? estimateTokens(stepsText) : 0;
     if (firstTokenMs && firstTokenMs > 5000 && thoughtTokens < 200) {
-      thoughtTokens += Math.min(8000, Math.round(((firstTokenMs - 2000) / 1000) * 35));
+      thoughtTokens += Math.min(24000, Math.round(((firstTokenMs - 2000) / 1000) * 55));
     }
     var isErr = /something went wrong|出错了|出了点问题|无法完成/i.test(visibleText.slice(0, 120));
 
@@ -2062,14 +2318,18 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
 
   function scheduleSettle() {
     if (settleTimer) clearTimeout(settleTimer);
-    settleTimer = setTimeout(finalizeTurn, 2200);
+    settleTimer = setTimeout(finalizeTurn, 4500);
   }
 
   function startTurnIfNeeded() {
     if (activeTurn) return;
-    var qNodes = document.querySelectorAll('user-query');
-    var lastQ = qNodes.length ? (qNodes[qNodes.length - 1].innerText || '').trim() : '';
-    var imgs = qNodes.length ? qNodes[qNodes.length - 1].querySelectorAll('img').length : 0;
+    var qNodes = getUserNodes();
+    var lastQNode = qNodes.length ? qNodes[qNodes.length - 1] : null;
+    var lastQ = lastQNode ? (lastQNode.innerText || '').trim() : '';
+    var imgs = lastQNode ? lastQNode.querySelectorAll('img').length : 0;
+    var fileChips = lastQNode ? lastQNode.querySelectorAll('file-preview, .file-preview, [data-test-id*="file"], [data-testid*="file"], a[download]').length : 0;
+    var rNodes = getRespNodes();
+    var prevLastResp = rNodes.length ? rNodes[rNodes.length - 1] : null;
     var cryptoApi = targetWin.crypto;
     var nonce = cryptoApi && typeof cryptoApi.randomUUID === 'function' ? cryptoApi.randomUUID() :
       (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2));
@@ -2077,8 +2337,10 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
       requestId: 'webai2pc-task:' + nonce,
       startMs: Date.now(),
       firstTokenMs: null,
+      prevRespCount: rNodes.length,
+      prevLastResp: prevLastResp,
       promptTokens: estimateTokens(lastQ),
-      attachmentTokens: imgs * 258
+      attachmentTokens: imgs * 258 + fileChips * 1200
     };
   }
 
@@ -2086,11 +2348,13 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     if (isGenerating()) {
       startTurnIfNeeded();
       if (activeTurn && activeTurn.firstTokenMs === null) {
-        var rNodes = document.querySelectorAll('model-response');
+        var rNodes = getRespNodes();
         var lastR = rNodes.length ? rNodes[rNodes.length - 1] : null;
-        var mEl = lastR ? (lastR.querySelector('message-content, .markdown') || lastR) : null;
-        if (mEl && (mEl.innerText || '').trim().length >= 8) {
-          activeTurn.firstTokenMs = Math.max(50, Date.now() - activeTurn.startMs);
+        if (lastR && lastR !== activeTurn.prevLastResp) {
+          var mEl = extractMsgEl(lastR);
+          if (mEl && (mEl.innerText || '').trim().length >= 8) {
+            activeTurn.firstTokenMs = Math.max(50, Date.now() - activeTurn.startMs);
+          }
         }
       }
       scheduleSettle();

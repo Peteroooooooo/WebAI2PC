@@ -9541,14 +9541,32 @@ def mount_standalone_status_ui(
             headers={"Cache-Control": "no-store"},
         )
 
-    def _usage_cors_headers() -> Dict[str, str]:
-        return {
-            "Access-Control-Allow-Origin": "*",
+    _ALLOWED_USAGE_ORIGINS = frozenset({
+        "https://gemini.google.com",
+        "https://chatgpt.com",
+        "https://chat.openai.com",
+    })
+
+    def _is_allowed_usage_origin(origin: str) -> bool:
+        o = str(origin or "").strip().rstrip("/").lower()
+        if not o:
+            return True
+        if o in _ALLOWED_USAGE_ORIGINS:
+            return True
+        return bool(re.match(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$", o))
+
+    def _usage_cors_headers(request: Optional[Request] = None) -> Dict[str, str]:
+        hdrs: Dict[str, str] = {
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Studio-Csrf",
-            "Access-Control-Allow-Private-Network": "true",
+            "Vary": "Origin",
             "Cache-Control": "no-store",
         }
+        origin = str(request.headers.get("origin") or "").strip() if request is not None else ""
+        if origin and _is_allowed_usage_origin(origin):
+            hdrs["Access-Control-Allow-Origin"] = origin
+            hdrs["Access-Control-Allow-Private-Network"] = "true"
+        return hdrs
 
     async def studio_usage_overview_ep(request: Request) -> Response:
         err_resp, minted = _check_studio_auth(
@@ -9563,7 +9581,8 @@ def mount_standalone_status_ui(
         if err_resp is not None:
             return err_resp
         policy.refresh()
-        doc = get_usage_overview(
+        doc = await asyncio.to_thread(
+            get_usage_overview,
             policy.state_root,
             range_key=str(request.query_params.get("range") or "all"),
             query=str(request.query_params.get("q") or ""),
@@ -9587,7 +9606,13 @@ def mount_standalone_status_ui(
         if err_resp is not None:
             return err_resp
         policy.refresh()
-        doc = get_usage_overview(policy.state_root, range_key="all", limit_sessions=200, limit_calls=500)
+        doc = await asyncio.to_thread(
+            get_usage_overview,
+            policy.state_root,
+            range_key="all",
+            limit_sessions=200,
+            limit_calls=500,
+        )
         raw = json.dumps(doc, ensure_ascii=False, indent=2)
         return Response(
             content=raw,
@@ -9607,8 +9632,8 @@ def mount_standalone_status_ui(
         if err_resp is not None:
             return err_resp
         policy.refresh()
-        updated = save_usage_settings(policy.state_root, data)
-        doc = get_usage_overview(policy.state_root)
+        updated = await asyncio.to_thread(save_usage_settings, policy.state_root, data)
+        doc = await asyncio.to_thread(get_usage_overview, policy.state_root)
         doc["settings"] = updated
         return _json_with_optional_cookie(doc, request, minted)
 
@@ -9618,8 +9643,8 @@ def mount_standalone_status_ui(
         if err_resp is not None:
             return err_resp
         policy.refresh()
-        res = sync_unsynced_mcp_sessions_to_cc_switch(policy.state_root)
-        res["overview"] = get_usage_overview(policy.state_root)
+        res = await asyncio.to_thread(sync_unsynced_mcp_sessions_to_cc_switch, policy.state_root)
+        res["overview"] = await asyncio.to_thread(get_usage_overview, policy.state_root)
         return _json_with_optional_cookie(res, request, minted)
 
     async def studio_usage_clear_ep(request: Request) -> Response:
@@ -9628,26 +9653,30 @@ def mount_standalone_status_ui(
         if err_resp is not None:
             return err_resp
         policy.refresh()
-        clear_usage_history(policy.state_root)
-        return _json_with_optional_cookie(get_usage_overview(policy.state_root), request, minted)
+        await asyncio.to_thread(clear_usage_history, policy.state_root)
+        return _json_with_optional_cookie(await asyncio.to_thread(get_usage_overview, policy.state_root), request, minted)
 
     async def studio_usage_ingest_ep(request: Request) -> Response:
+        origin = str(request.headers.get("origin") or "").strip()
+        cors_hdrs = _usage_cors_headers(request)
+        if origin and not _is_allowed_usage_origin(origin):
+            return JSONResponse({"ok": False, "error": "Origin not allowed"}, status_code=403, headers=cors_hdrs)
         if request.method == "OPTIONS":
-            return Response(status_code=204, headers=_usage_cors_headers())
+            return Response(status_code=204, headers=cors_hdrs)
         # Strictly local loopback only (public gateways already block /api/studio/*)
         client_host = (request.client.host if request.client else "") or ""
         if client_host not in ("127.0.0.1", "::1", "localhost"):
-            return JSONResponse({"ok": False, "error": "Loopback only"}, status_code=403, headers=_usage_cors_headers())
+            return JSONResponse({"ok": False, "error": "Loopback only"}, status_code=403, headers=cors_hdrs)
         try:
             body_raw = await request.body()
             payload = json.loads(body_raw.decode("utf-8"))
             if not isinstance(payload, dict):
-                return JSONResponse({"ok": False, "error": "JSON object expected"}, status_code=400, headers=_usage_cors_headers())
+                return JSONResponse({"ok": False, "error": "JSON object expected"}, status_code=400, headers=cors_hdrs)
         except Exception:
-            return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400, headers=_usage_cors_headers())
+            return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400, headers=cors_hdrs)
         policy.refresh()
-        result = ingest_browser_turn(policy.state_root, payload)
-        return JSONResponse(result, status_code=200, headers=_usage_cors_headers())
+        result = await asyncio.to_thread(ingest_browser_turn, policy.state_root, payload)
+        return JSONResponse(result, status_code=200, headers=cors_hdrs)
 
     async def studio_usage_script_ep(request: Request) -> Response:
         req_path = str(request.url.path or "")
@@ -9655,7 +9684,7 @@ def mount_standalone_status_ui(
         host_hdr = str(request.headers.get("host") or f"127.0.0.1:{listen_port}").strip()
         origin = f"http://{host_hdr}"
         js_text = build_task_tracker_script(studio_origin=origin, for_ferdium=for_ferdium)
-        hdrs = _usage_cors_headers()
+        hdrs = _usage_cors_headers(request)
         hdrs["Content-Type"] = "application/javascript; charset=utf-8"
         return Response(content=js_text, status_code=200, headers=hdrs)
 
