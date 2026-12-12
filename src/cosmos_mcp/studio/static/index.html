@@ -2085,7 +2085,7 @@
               <div class="settings-pane-head settings-pane-head-flex" style="margin-bottom:10px;">
                 <div style="min-width:0;flex:1 1 240px;">
                   <h2 class="settings-pane-title">用量与 Token 统计</h2>
-                  <p class="settings-pane-desc">仅展示可实测与可推算的真实指标（MCP 载荷 + Ferdium/浏览器 Task 采集），不填充假数据；支持同步写入 CC Switch。</p>
+                  <p class="settings-pane-desc">调用记录来自本机。Token、缓存和费用为估算，不是服务商账单。仅有 MCP 记录时，模型按配置推定，无法实测推理用量与首字延迟。</p>
                 </div>
                 <div class="ws-actions" style="flex-wrap:wrap;">
                   <button type="button" class="btn btn-sm" id="usage-export-btn">导出 JSON</button>
@@ -2098,7 +2098,7 @@
               <div class="card" style="padding:10px 12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
                 <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
                   <div class="rules-mode-seg" id="usage-range-group" role="radiogroup" aria-label="时间范围" style="flex-wrap:nowrap;">
-                    <button type="button" class="rules-mode-seg-btn active" data-usage-range="today">Today</button>
+                    <button type="button" class="rules-mode-seg-btn active" data-usage-range="today" title="从服务所在电脑的本地零点开始">今日</button>
                     <button type="button" class="rules-mode-seg-btn" data-usage-range="7d">7d</button>
                     <button type="button" class="rules-mode-seg-btn" data-usage-range="14d">14d</button>
                     <button type="button" class="rules-mode-seg-btn" data-usage-range="30d">30d</button>
@@ -2147,31 +2147,33 @@
                   <div id="usage-kpi-failed-sub" class="item-meta" style="margin-top:2px;">0 sessions</div>
                 </div>
                 <div class="card" style="padding:12px 14px;margin:0;">
-                  <div class="item-meta">Cost 等价 API 折算</div>
+                  <div class="item-meta">Cost 预估费用</div>
                   <div id="usage-kpi-cost" style="font-size:20px;font-weight:700;margin-top:4px;">$0</div>
                   <div id="usage-kpi-cost-sub" class="item-meta" style="margin-top:2px;">今日 $0</div>
                 </div>
                 <div class="card" style="padding:12px 14px;margin:0;">
-                  <div class="item-meta">Tokens 总计</div>
+                  <div class="item-meta">Tokens 估算总量</div>
                   <div id="usage-kpi-tokens" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
-                  <div id="usage-kpi-tokens-sub" class="item-meta" style="margin-top:2px;">Reasoning —</div>
+                  <div id="usage-kpi-tokens-sub" class="item-meta" style="margin-top:2px;">推理估算 —</div>
                 </div>
                 <div class="card" style="padding:12px 14px;margin:0;">
-                  <div class="item-meta">Input 新增输入</div>
+                  <div class="item-meta">Input 新增输入估算</div>
                   <div id="usage-kpi-input" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
                   <div id="usage-kpi-input-sub" class="item-meta" style="margin-top:2px;">of token mix 0%</div>
                 </div>
                 <div class="card" style="padding:12px 14px;margin:0;">
-                  <div class="item-meta">Output 输出</div>
+                  <div class="item-meta">Output 输出估算</div>
                   <div id="usage-kpi-output" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
                   <div id="usage-kpi-output-sub" class="item-meta" style="margin-top:2px;">of token mix 0%</div>
                 </div>
                 <div class="card" style="padding:12px 14px;margin:0;">
-                  <div class="item-meta">Cached 缓存命中</div>
+                  <div class="item-meta">Cached 缓存读取估算</div>
                   <div id="usage-kpi-cached" style="font-size:20px;font-weight:700;margin-top:4px;">0</div>
-                  <div id="usage-kpi-cached-sub" class="item-meta" style="margin-top:2px;">Hit rate 0%</div>
+                  <div id="usage-kpi-cached-sub" class="item-meta" style="margin-top:2px;">估算命中率 0%</div>
                 </div>
               </div>
+
+              <p class="item-meta" style="margin-bottom:12px;">MCP 可见载荷（Token 估算，不另加到总量）：入参 <strong id="usage-mcp-args">0</strong> · 返回 <strong id="usage-mcp-results">0</strong></p>
 
               <!-- CPA 3-Tab Data View: Accounts | Tools | Realtime -->
               <div class="card" style="padding:12px;margin-bottom:14px;">
@@ -2197,9 +2199,9 @@
                         <th style="padding:6px 8px;">RECENT STATUS</th>
                         <th style="padding:6px 8px;">SUCCESS RATE</th>
                         <th style="padding:6px 8px;">CALLS</th>
-                        <th scope="col" style="padding:6px 8px;">TOTAL</th>
+                        <th scope="col" style="padding:6px 8px;">总量估算</th>
                         <th style="padding:6px 8px;">TPS / TTFT</th>
-                        <th style="padding:6px 8px;">COST</th>
+                        <th style="padding:6px 8px;">费用估算</th>
                       </tr>
                     </thead>
                     <tbody id="usage-accounts-body">
@@ -2236,8 +2238,8 @@
                         <th style="padding:6px 8px;">STATUS</th>
                         <th style="padding:6px 8px;">TPS</th>
                         <th style="padding:6px 8px;">TTFT / ELAPSED</th>
-                        <th scope="col" style="padding:6px 8px;">TOKENS</th>
-                        <th style="padding:6px 8px;">COST</th>
+                        <th scope="col" style="padding:6px 8px;">Token 估算</th>
+                        <th style="padding:6px 8px;">费用估算</th>
                       </tr>
                     </thead>
                     <tbody id="usage-realtime-body">

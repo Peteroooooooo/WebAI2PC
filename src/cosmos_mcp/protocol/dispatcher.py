@@ -1917,11 +1917,7 @@ class KernelDispatcher:
                 caller_val = str(usage_meta.get("caller") or "").strip()
                 usage_session_hint = str(explicit_sid or caller_val or "").strip()
                 if not usage_session_hint and req_mcp_sid:
-                    _plat_low = f"{req_client_platform} {req_user_agent}".lower()
-                    if "openai" in _plat_low or "chatgpt" in _plat_low:
-                        usage_session_hint = f"chatgpt-dot:{req_mcp_sid}"
-                    else:
-                        usage_session_hint = f"mcp-sid:{req_mcp_sid}"
+                    usage_session_hint = f"mcp-sid:{req_mcp_sid}"
                 _submit_usage_record(
                     record_mcp_call,
                     st_root,

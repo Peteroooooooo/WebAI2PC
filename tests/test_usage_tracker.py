@@ -295,7 +295,7 @@ def test_official_gemini4_and_chatgpt_dot_pricing_routing(tmp_path: Path) -> Non
         },
     )
 
-    # 1. ChatGPT Dot caller auto-routes to chatgpt-dot session & gpt-6.2-astra official pricing ($8/$40/$0.40)
+    # 1. ChatGPT Dot caller auto-routes to chatgpt-dot session & gpt-6.3-astra official pricing ($8/$40/$0.40)
     record_mcp_call(
         state_root,
         tool_name="pc_read_file",
@@ -321,8 +321,8 @@ def test_official_gemini4_and_chatgpt_dot_pricing_routing(tmp_path: Path) -> Non
     ov = get_usage_overview(state_root)
     sessions = {s["session_key"]: s for s in ov["sessions"]}
     assert "chatgpt-dot" in sessions
-    assert sessions["chatgpt-dot"]["model"] == "gpt-6.2-astra"
-    assert sessions["chatgpt-dot"]["pricing_model"] == "gpt-6.2-astra"
+    assert sessions["chatgpt-dot"]["model"] == "gpt-6.3-astra"
+    assert sessions["chatgpt-dot"]["pricing_model"] == "gpt-6.3-astra"
     assert sessions["chatgpt-dot"]["account_label"] == "ChatGPT Dot"
     assert float(sessions["chatgpt-dot"]["total_cost_usd"]) > 0
 
@@ -340,7 +340,7 @@ def test_official_gemini4_and_chatgpt_dot_pricing_routing(tmp_path: Path) -> Non
         ).fetchall()
     }
     conn.close()
-    assert rows["chatgpt-dot"] == ("openai-official", "codex", "chatgpt_dot", "gpt-6.2-astra", "gpt-6.2-astra")
+    assert rows["chatgpt-dot"] == ("openai-official", "codex", "chatgpt_dot", "gpt-6.3-astra", "gpt-6.3-astra")
     assert rows["gemini-web:gem4_01"] == ("gemini-official", "gemini", "gemini_web", "gemini-4-neon", "gemini-4-neon")
 
 
@@ -369,7 +369,7 @@ def test_chatgpt_dot_auto_detect_without_caller(tmp_path: Path) -> None:
         client_platform="OpenAI ChatGPT",
         user_agent="openai-mcp/1.0.0",
     )
-    # Ad-hoc caller ("audit-client") from OpenAI transport still bills as gpt-6.2-astra
+    # Ad-hoc caller ("audit-client") from OpenAI transport still bills as gpt-6.3-astra
     record_mcp_call(
         state_root,
         tool_name="pc_find_files",
@@ -386,10 +386,10 @@ def test_chatgpt_dot_auto_detect_without_caller(tmp_path: Path) -> None:
     ov = get_usage_overview(state_root)
     sessions = {s["session_key"]: s for s in ov["sessions"]}
     assert "chatgpt-dot" in sessions
-    assert sessions["chatgpt-dot"]["model"] == "gpt-6.2-astra"
+    assert sessions["chatgpt-dot"]["model"] == "gpt-6.3-astra"
     assert sessions["chatgpt-dot"]["account_label"] == "ChatGPT Dot"
     assert "audit-client" in sessions
-    assert sessions["audit-client"]["model"] == "gpt-6.2-astra"
+    assert sessions["audit-client"]["model"] == "gpt-6.3-astra"
     assert sessions["audit-client"]["account_label"] == "ChatGPT Dot"
 
 
@@ -470,7 +470,7 @@ def test_browser_merge_replaces_precounted_steps_in_established_session(tmp_path
     with closing(sqlite3.connect(cc)) as db:
         assert list(db.execute("SELECT request_id FROM proxy_request_logs ORDER BY request_id")) == [("turn-a",), ("turn-b",)]
 
-def test_partial_merge_keeps_unmatched_calls_and_moves_anonymous_owner(tmp_path: Path) -> None:
+def test_partial_merge_keeps_unmatched_calls_in_the_same_session(tmp_path: Path) -> None:
     from unittest.mock import patch
 
     cc = tmp_path / "cc.db"
@@ -482,17 +482,16 @@ def test_partial_merge_keeps_unmatched_calls_and_moves_anonymous_owner(tmp_path:
         call("partial", "remains independent")
     with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1100.0):
         call("partial", "roll up")
-        call("", "anonymous to merge")
     with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1101.0):
         merged = ingest_browser_turn(tmp_path, {"session_id": "partial", "request_id": "part",
             "prompt_tokens": 15, "turn_started_at": 1099.0, "turn_completed_at": 1101.0})
-    assert merged["mcp_calls_merged"] == 2
+    assert merged["mcp_calls_merged"] == 1
     with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
         db.row_factory = sqlite3.Row
         sessions = list(db.execute("SELECT * FROM task_sessions"))
         assert len(sessions) == 1
         session = sessions[0]
-        assert (session["session_key"], session["mcp_call_count"], session["turn_count"]) == ("partial", 3, 2)
+        assert (session["session_key"], session["mcp_call_count"], session["turn_count"]) == ("partial", 2, 2)
         pending = db.execute("SELECT * FROM mcp_tool_calls WHERE ingested_turn_id=''").fetchone()
         assert pending["ts"] == 1000
         for field in ("input_tokens", "cache_read_tokens", "output_tokens"):
@@ -530,144 +529,56 @@ def test_legacy_pending_step_columns_and_concurrent_retry(tmp_path: Path) -> Non
         assert db.execute("SELECT COUNT(*) FROM task_turns").fetchone() == (2,)
 
 
-def test_chatgpt_dot_idle_reset_anon_cap_and_start_ts_parallel_burst(tmp_path: Path) -> None:
-    from unittest.mock import patch
-    from cosmos_mcp.core import usage_tracker
-
+def test_anonymous_mcp_counts_only_payloads_and_uses_start_time_for_bursts(tmp_path: Path) -> None:
     cc = tmp_path / "cc.db"
     _create_mock_cc_switch_db(cc)
     save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": True})
-
-    # 1. Initial call on anonymous chatgpt-dot bucket
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1000.0):
-        record_mcp_call(
-            tmp_path, tool_name="pc_run_command", base_name="run_command",
-            client_platform="ChatGPT", args={"cmd": "echo 1"}, result="x" * 2000, duration_ms=500.0,
-        )
-
-    # 2. Long-running parallel call: started at t=1001.0 (dt=1s <= 4s) but finished at t=1013.0 (duration=12s)
-    #    Must NOT re-bill prev_ctx as step_cache_read_tokens!
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1013.0):
-        record_mcp_call(
-            tmp_path, tool_name="pc_cua_window", base_name="cua_window",
-            client_platform="ChatGPT", args={"action": "capture"}, result="y" * 2000, duration_ms=12000.0,
-        )
-
-    # 3. Sequential call 60s later (started at t=1073.0, finished at t=1075.0) -> hits prefix cache
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=1075.0):
-        record_mcp_call(
-            tmp_path, tool_name="pc_read_file", base_name="read_file",
-            client_platform="ChatGPT", args={"path": "a.py"}, result="z" * 2000, duration_ms=2000.0,
-        )
-
-    # 4. Idle gap > ANONYMOUS_SESSION_IDLE_RESET_SEC (1800s)
-    #    Must reset prev_ctx = 0 instead of charging stale context as uncached input!
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=2950.0):
-        record_mcp_call(
-            tmp_path, tool_name="pc_run_command", base_name="run_command",
-            client_platform="ChatGPT", args={"cmd": "echo 2"}, result="ok", duration_ms=1000.0,
-        )
+    # Call 2 starts one second after call 1 completes but runs for twelve seconds.
+    for ts, duration in [(1000, 500), (1013, 12000), (1075, 2000), (2950, 1000)]:
+        record_mcp_call(tmp_path, tool_name="read", base_name="read", client_platform="ChatGPT",
+                        args={"file": "a.py"}, result="abc " * 100, recorded_ts=ts, duration_ms=duration)
 
     with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
-        db.row_factory = sqlite3.Row
-        rows = db.execute(
-            "SELECT * FROM mcp_tool_calls WHERE session_key='chatgpt-dot' ORDER BY id ASC"
-        ).fetchall()
-        assert len(rows) == 4
-        # Call 2: parallel burst via start_ts -> 0 cache read, 0 turn_inc
-        assert rows[1]["step_cache_read_tokens"] == 0
-        assert rows[1]["step_turn_inc"] == 0
-        # Call 3: sequential within TTL -> cache hit > 0, turn_inc == 1
-        assert rows[2]["step_cache_read_tokens"] > 14000
-        assert rows[2]["step_turn_inc"] == 1
-        # Call 4: after >300s idle -> reset to fresh overhead (~14200 + tiny result), NOT prev_ctx + result
-        assert rows[3]["step_cache_read_tokens"] == 0
-        assert rows[3]["step_input_tokens"] < 15000
-        assert rows[3]["step_turn_inc"] == 1
+        rows = db.execute("SELECT step_turn_inc, result_tokens, arg_tokens FROM mcp_tool_calls "
+                          "WHERE session_key='chatgpt-dot' ORDER BY id").fetchall()
+    assert [inc for inc, _, _ in rows] == [1, 0, 1, 1]
+    with closing(sqlite3.connect(cc)) as db:
+        charges = db.execute("SELECT input_tokens, output_tokens, cache_read_tokens "
+                             "FROM proxy_request_logs ORDER BY created_at").fetchall()
+    assert charges == [(result, args, 0) for _, result, args in rows]
+    summary = get_usage_overview(tmp_path)["summary"]
+    assert summary["total_tokens"] == sum(result + args for _, result, args in rows)
+    assert summary["cache_read_tokens"] == 0
 
-    # 5. Anonymous bucket cap stays <= ANONYMOUS_MAX_CONTEXT_TOKENS (500k), never 1M
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=2960.0):
-        record_mcp_call(
-            tmp_path, tool_name="pc_read_file", base_name="read_file",
-            client_platform="ChatGPT", args={"path": "big.txt"}, result="word " * 600000, duration_ms=100.0,
-        )
+
+def test_overlapping_turns_only_claim_explicit_session_matches(tmp_path: Path) -> None:
+    cc = tmp_path / "cc.db"
+    _create_mock_cc_switch_db(cc)
+    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": True})
+    unrelated = ("mcp:default", "chatgpt-dot", "mcp-sid:abc", "mcp-sid:openai:xyz")
+    named = ("chatgpt-dot:a", "chatgpt-dot:b", "gemini-web:example")
+    for sid in (*unrelated, *named):
+        record_mcp_call(tmp_path, tool_name="read", base_name="read", session_hint=sid,
+                        args={"id": sid}, result="example", recorded_ts=3000)
+    with closing(sqlite3.connect(cc)) as db:
+        before = dict(db.execute("SELECT session_id, request_id FROM proxy_request_logs"))
+    assert set(before) == set(unrelated + named)
+
+    for sid in (*named, "chatgpt-dot"):
+        turn = ingest_browser_turn(tmp_path, {
+            "session_id": sid, "request_id": "turn-" + sid,
+            "model": "gpt-6.3-astra" if sid.startswith("chatgpt-dot") else "gemini-4-neon",
+            "prompt_tokens": 20, "visible_output_tokens": 30,
+            "turn_started_at": 2999, "turn_completed_at": 3001,
+        })
+        assert turn["mcp_calls_merged"] == int(sid in named)
+
     with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
-        db.row_factory = sqlite3.Row
-        sess = db.execute("SELECT * FROM task_sessions WHERE session_key='chatgpt-dot'").fetchone()
-        assert sess["cumulative_context_tokens"] <= usage_tracker.ANONYMOUS_MAX_CONTEXT_TOKENS
-
-
-def test_chatgpt_dot_browser_merge_retires_anonymous_dot_and_isolates_gemini(tmp_path: Path) -> None:
-    from unittest.mock import patch
-
-    cc = tmp_path / "cc.db"
-    _create_mock_cc_switch_db(cc)
-    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": True})
-
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=2000.0):
-        record_mcp_call(tmp_path, tool_name="t_dot", base_name="t_dot", client_platform="ChatGPT", result="dot res")
-        record_mcp_call(tmp_path, tool_name="t_gem", base_name="t_gem", client_platform="Gemini Web", result="gem res")
-
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=2001.0):
-        merged = ingest_browser_turn(tmp_path, {
-            "session_id": "chatgpt-dot:conv1",
-            "request_id": "dot-turn-1",
-            "model": "gpt-6.2-astra",
-            "prompt_tokens": 20,
-            "visible_output_tokens": 30,
-            "turn_started_at": 1999.0,
-            "turn_completed_at": 2001.0,
-        })
-    assert merged["ok"] is True
-    assert merged["mcp_calls_merged"] == 1
+        owners = dict(db.execute("SELECT session_key, ingested_turn_id FROM mcp_tool_calls"))
+    assert owners == {sid: ("turn-" + sid if sid in named else "") for sid in before}
     with closing(sqlite3.connect(cc)) as db:
-        rids = {r[0] for r in db.execute("SELECT request_id FROM proxy_request_logs")}
-        assert "dot-turn-1" in rids
-        # Gemini provisional call remains untouched, ChatGPT Dot provisional call was retired
-        assert len(rids) == 2
-
-
-def test_streamable_http_mcp_sid_merges_and_retires_in_cc_switch(tmp_path: Path) -> None:
-    from unittest.mock import patch
-
-    cc = tmp_path / "cc.db"
-    _create_mock_cc_switch_db(cc)
-    save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": True})
-
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=3000.0):
-        record_mcp_call(
-            tmp_path, tool_name="pc_read_file", base_name="read_file",
-            session_hint="mcp-sid:s_abc123", args={"path": "a.py"}, result="hello" * 200, duration_ms=40.0,
-        )
-        record_mcp_call(
-            tmp_path, tool_name="pc_read_file", base_name="read_file",
-            session_hint="chatgpt-dot:s_xyz789", client_platform="ChatGPT", args={"path": "b.py"}, result="world" * 200, duration_ms=40.0,
-        )
-
-    with patch("cosmos_mcp.core.usage_tracker.time.time", return_value=3001.0):
-        gem_turn = ingest_browser_turn(tmp_path, {
-            "session_id": "gemini-web:conv_gem_1",
-            "request_id": "gem-sid-turn-1",
-            "model": "gemini-4-neon",
-            "prompt_tokens": 50,
-            "visible_output_tokens": 120,
-            "turn_started_at": 2999.0,
-            "turn_completed_at": 3001.0,
-        })
-        dot_turn = ingest_browser_turn(tmp_path, {
-            "session_id": "chatgpt-dot:conv_dot_1",
-            "request_id": "dot-sid-turn-1",
-            "model": "gpt-6.2-astra",
-            "prompt_tokens": 50,
-            "visible_output_tokens": 120,
-            "turn_started_at": 2999.0,
-            "turn_completed_at": 3001.0,
-        })
-    assert gem_turn["mcp_calls_merged"] == 1
-    assert dot_turn["mcp_calls_merged"] == 1
-    with closing(sqlite3.connect(cc)) as db:
-        rids = {r[0] for r in db.execute("SELECT request_id FROM proxy_request_logs")}
-        assert rids == {"gem-sid-turn-1", "dot-sid-turn-1"}
+        ids = {row[0] for row in db.execute("SELECT request_id FROM proxy_request_logs")}
+    assert ids == {before[sid] for sid in unrelated} | {"turn-" + sid for sid in (*named, "chatgpt-dot")}
 
 
 def test_sequential_2s_gap_not_swallowed_by_burst_window(tmp_path: Path) -> None:
@@ -759,26 +670,27 @@ def test_userscript_guards_prev_resp_and_model_reset() -> None:
     assert "chatgpt-dot:" in js
 
 
-def test_pure_mcp_implicit_reasoning_fallback_and_browser_supersede(tmp_path: Path) -> None:
+def test_explicit_session_mcp_pause_does_not_invent_reasoning(tmp_path: Path) -> None:
     cc = tmp_path / "cc.db"
     _create_mock_cc_switch_db(cc)
     save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": False})
 
     record_mcp_call(
         tmp_path, tool_name="pc_find_files", base_name="find_files",
-        session_hint="chatgpt-dot", client_platform="ChatGPT",
+        session_hint="chatgpt-dot:explicit", client_platform="ChatGPT",
         args={"path": "."}, result="a.py", duration_ms=50.0, recorded_ts=6000.0,
     )
-    # 20s thinking pause before next step -> adds implicit reasoning (~(20-1.5)*45 = 832 tokens)
+    # A gap can also mean user idle time, queueing or network delay.
     record_mcp_call(
         tmp_path, tool_name="pc_read_file", base_name="read_file",
-        session_hint="chatgpt-dot", client_platform="ChatGPT",
+        session_hint="chatgpt-dot:explicit", client_platform="ChatGPT",
         args={"path": "a.py"}, result="print(1)", duration_ms=50.0, recorded_ts=6020.05,
     )
     with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
         db.row_factory = sqlite3.Row
         rows = db.execute("SELECT arg_tokens, step_output_tokens FROM mcp_tool_calls ORDER BY id ASC").fetchall()
-        assert rows[1]["step_output_tokens"] > rows[1]["arg_tokens"] + 500
+        assert len(rows) == 2
+        assert all(r["step_output_tokens"] == r["arg_tokens"] for r in rows)
 
 
 

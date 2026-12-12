@@ -8703,7 +8703,7 @@
     if ($("usage-kpi-cost")) $("usage-kpi-cost").textContent = fmtCost(sum.total_cost_usd);
     if ($("usage-kpi-cost-sub")) $("usage-kpi-cost-sub").textContent = "今日 " + fmtCost(sum.today_cost_usd);
     if ($("usage-kpi-tokens")) $("usage-kpi-tokens").textContent = fmtTok(sum.total_tokens);
-    if ($("usage-kpi-tokens-sub")) $("usage-kpi-tokens-sub").textContent = sum.reasoning_tokens > 0 ? ("Reasoning " + fmtTok(sum.reasoning_tokens)) : "Reasoning —（待前端采集）";
+    if ($("usage-kpi-tokens-sub")) $("usage-kpi-tokens-sub").textContent = sum.reasoning_tokens > 0 ? ("推理估算 " + fmtTok(sum.reasoning_tokens)) : "推理估算 —";
     if ($("usage-kpi-input")) $("usage-kpi-input").textContent = fmtTok(sum.input_tokens);
     if ($("usage-kpi-input-sub")) {
       var uncachedPct = sum.uncached_input_share_pct != null ? sum.uncached_input_share_pct : (sum.input_share_pct || 0);
@@ -8711,9 +8711,11 @@
       $("usage-kpi-input-sub").textContent = "新增占比 " + String(uncachedPct) + "% · 含缓存 " + fmtTok(totalIn);
     }
     if ($("usage-kpi-output")) $("usage-kpi-output").textContent = fmtTok(sum.output_tokens);
-    if ($("usage-kpi-output-sub")) $("usage-kpi-output-sub").textContent = "of token mix " + String(sum.output_share_pct || 0) + "%";
+    if ($("usage-kpi-output-sub")) $("usage-kpi-output-sub").textContent = "输出占比 " + String(sum.output_share_pct || 0) + "%";
     if ($("usage-kpi-cached")) $("usage-kpi-cached").textContent = fmtTok(sum.cache_read_tokens);
-    if ($("usage-kpi-cached-sub")) $("usage-kpi-cached-sub").textContent = "Hit rate " + String(sum.cache_hit_rate || 0) + "%";
+    if ($("usage-kpi-cached-sub")) $("usage-kpi-cached-sub").textContent = "估算命中率 " + String(sum.cache_hit_rate || 0) + "%";
+    if ($("usage-mcp-args")) $("usage-mcp-args").textContent = usageTokenExactFormat.format(sum.mcp_arg_tokens || 0);
+    if ($("usage-mcp-results")) $("usage-mcp-results").textContent = usageTokenExactFormat.format(sum.mcp_result_tokens || 0);
 
     // Sync filter dropdown options while preserving selected values
     var accSel = $("usage-filter-account");
@@ -8781,7 +8783,7 @@
           return (
             '<tr style="border-bottom:1px solid var(--border);">' +
             '<td style="padding:7px 8px;"><div style="font-weight:600;">' + _uEsc(maskAccountLabel(a.account_label)) + '</div><div class="item-meta">' + _uEsc(a.source || "mcp_only") + " · " + String(a.session_count || 0) + " 会话</div></td>" +
-            '<td style="padding:7px 8px;font-family:monospace;">' + _uEsc(a.model || "-") + "</td>" +
+            '<td style="padding:7px 8px;font-family:monospace;">' + _uEsc(a.model || "未知") + "</td>" +
             '<td style="padding:7px 8px;white-space:nowrap;">' + renderStatusBars(a.recent_statuses) + "</td>" +
             '<td style="padding:7px 8px;font-weight:600;color:' + (a.success_rate >= 90 ? "#16a34a" : "#d97706") + ';">' + String(a.success_rate || 0) + "%</td>" +
             '<td style="padding:7px 8px;">' + String(a.calls || 0) + "</td>" +
@@ -8840,7 +8842,7 @@
             '<tr style="' + rowStyle + '">' +
             '<td style="padding:6px 8px;white-space:nowrap;font-family:monospace;">' + _uEsc(tsStr) + "</td>" +
             '<td style="padding:6px 8px;"><div>' + _uEsc(maskAccountLabel(r.account_label)) + '</div><div class="item-meta">' + _uEsc(r.source || "mcp_only") + "</div></td>" +
-            '<td style="padding:6px 8px;"><div style="font-family:monospace;">' + _uEsc(r.model || "-") + '</div><div class="item-meta">' + _uEsc(r.tool_or_step || "-") + "</div></td>" +
+            '<td style="padding:6px 8px;"><div style="font-family:monospace;">' + _uEsc(r.model || "未知") + '</div><div class="item-meta">' + _uEsc(r.tool_or_step || "-") + "</div></td>" +
             '<td style="padding:6px 8px;white-space:nowrap;">' + stHtml + "</td>" +
             '<td style="padding:6px 8px;">' + (r.tps > 0 ? String(r.tps) : "—") + "</td>" +
             '<td style="padding:6px 8px;white-space:nowrap;">' + fmtMs(r.first_token_ms) + " / " + fmtMs(r.latency_ms) + "</td>" +

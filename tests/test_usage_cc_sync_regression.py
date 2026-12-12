@@ -33,7 +33,7 @@ def _turn(state, sid, **overrides):
     return tracker.ingest_browser_turn(state, {
         "request_id": "webai2pc-task:regression",
         "session_id": sid,
-        "model": "gpt-6.2-astra" if sid == "chatgpt-dot" else "gemini-4-neon",
+        "model": "gpt-6.3-astra" if sid == "chatgpt-dot:confirmed" else "gemini-4-neon",
         "prompt_tokens": 17,
         "visible_output_tokens": 31,
         "turn_started_at": now - 30,
@@ -74,7 +74,7 @@ class TestCCSync(unittest.TestCase):
         self.assertEqual(_rows(cc_db), sorted([unrelated, _expected_row(turn)]))
 
     def test_dot_replaces_only_the_merged_call(self):
-        self.assert_consolidation("chatgpt-dot")
+        self.assert_consolidation("chatgpt-dot:confirmed")
 
     def test_gemini_replaces_only_the_merged_call(self):
         self.assert_consolidation("gemini-web:control")
@@ -160,7 +160,7 @@ class TestCCSync(unittest.TestCase):
 
     def test_failed_provisional_delete_rolls_back_destination_insert(self):
         state, cc_db = self.state, self.cc_db
-        sid = "chatgpt-dot"
+        sid = "chatgpt-dot:confirmed"
         _call(state, sid)
         before = _rows(cc_db)
         with closing(sqlite3.connect(cc_db)) as db:

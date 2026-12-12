@@ -30,7 +30,7 @@ USAGE_SETTINGS_FILENAME = "usage_settings.json"
 MILLION = Decimal("1000000")
 
 DEFAULT_MODEL = "gemini-4-neon"
-DEFAULT_CHATGPT_DOT_MODEL = "gpt-6.2-astra"
+DEFAULT_CHATGPT_DOT_MODEL = "gpt-6.3-astra"
 DEFAULT_PRICING_MAP: Dict[str, str] = {
     "gemini-4-neon": "gemini-4-neon",
     "4 neon": "gemini-4-neon",
@@ -52,6 +52,7 @@ BUILTIN_OFFICIAL_PRICING: Dict[str, Tuple[Decimal, Decimal, Decimal, Decimal]] =
     "gemini-4-carbon": (Decimal("4.00"), Decimal("20.00"), Decimal("0.20"), Decimal("0")),
     "gemini-4-argon": (Decimal("4.00"), Decimal("20.00"), Decimal("0.20"), Decimal("0")),
     "gemini-4-hydrogen": (Decimal("1.50"), Decimal("7.50"), Decimal("0.075"), Decimal("0")),
+    "gpt-6.3-astra": (Decimal("8.00"), Decimal("40.00"), Decimal("0.40"), Decimal("10.00")),
     "gpt-6.2-astra": (Decimal("8.00"), Decimal("40.00"), Decimal("0.40"), Decimal("10.00")),
     "gpt-6.2-sol": (Decimal("2.00"), Decimal("10.00"), Decimal("0.10"), Decimal("2.50")),
     "gpt-6-astra": (Decimal("10.00"), Decimal("50.00"), Decimal("1.00"), Decimal("12.50")),
@@ -67,19 +68,14 @@ CACHE_TTL_SEC = 300
 MAX_CONTEXT_TOKENS = 1000000
 ANONYMOUS_MAX_CONTEXT_TOKENS = 500000
 DEFAULT_SESSION_IDLE_RESET_SEC = 1800
-ANONYMOUS_SESSION_IDLE_RESET_SEC = 1800
 ANONYMOUS_SESSION_KEYS = frozenset({"mcp:default", "chatgpt-dot"})
 PARALLEL_BURST_WINDOW_SEC = 1.5
-MCP_IMPLICIT_REASONING_MIN_DT_SEC = 3.0
-MCP_IMPLICIT_REASONING_MAX_DT_SEC = 180.0
-MCP_IMPLICIT_REASONING_TOK_PER_SEC = 45.0
-MCP_IMPLICIT_REASONING_CAP_TOKENS = 12000
 
 _DB_LOCK = threading.RLock()
 _CC_SYNC_LOCK = threading.Lock()
 _INITIALIZED_DBS: set = set()
 _DATA_URI_B64_RE = re.compile(r"data:(?:image|audio|video|application/pdf)[^;\"'\s]*;base64,[A-Za-z0-9+/=]{128,}")
-_RAW_B64_BLOB_RE = re.compile(r'"[A-Za-z0-9+/=]{1500,}"')
+_IMAGE_B64_RE = re.compile(r"[A-Za-z0-9+/]{128,}={0,2}")
 _MEDIA_B64_KEYS = frozenset({
     "image_base64",
     "base64_png",
@@ -136,16 +132,19 @@ def estimate_tokens(text: Any) -> int:
     if not s.strip():
         return 0
     if len(s) > 80000:
-        sample = s[:40000] + "\n" + s[-20000:]
-        ratio = len(s) / max(1, len(sample))
-        return max(1, int(round(estimate_tokens(sample) * ratio)))
+        # Sample across the whole payload; logs often change format in the middle.
+        width, windows = 5000, 12
+        starts = ((2 * i + 1) * len(s) // (2 * windows) - width // 2 for i in range(windows))
+        sampled = sum(estimate_tokens(s[i:i + width]) for i in starts)
+        return max(1, round(sampled * len(s) / (width * windows)))
 
     tokens = 0.0
     for m in _TOKEN_SEGMENT_RE.finditer(s):
         if m.group(1):
             tokens += max(3.0, len(m.group(1)) * 0.42)
         elif m.group(2):
-            tokens += len(m.group(2)) * 0.45
+            word = m.group(2)
+            tokens += len(word) if word.isdigit() else len(word) * 0.45
         elif m.group(3):
             tokens += len(m.group(3))
         elif m.group(4):
@@ -172,7 +171,7 @@ def estimate_tokens(text: Any) -> int:
     return max(1, int(round(tokens)))
 
 
-def _strip_media_blobs(obj: Any) -> Tuple[Any, int]:
+def _strip_media_blobs(obj: Any, *, images: bool = False) -> Tuple[Any, int]:
     """Recursively replace MCP ImageContent/Audio/Resource & base64 blobs with placeholders.
 
     Returns `(sanitized_obj, media_block_count)` so binary/base64 payloads are billed at
@@ -182,7 +181,7 @@ def _strip_media_blobs(obj: Any) -> Tuple[Any, int]:
         out_list = []
         media_cnt = 0
         for item in obj:
-            san, cnt = _strip_media_blobs(item)
+            san, cnt = _strip_media_blobs(item, images=images)
             out_list.append(san)
             media_cnt += cnt
         return out_list, media_cnt
@@ -207,32 +206,16 @@ def _strip_media_blobs(obj: Any) -> Tuple[Any, int]:
             if kl in _MEDIA_B64_KEYS and isinstance(v, str) and len(v) > 128:
                 out_dict[k] = "<media>"
                 media_cnt += 1
-            elif kl in ("content_blocks", "images") and isinstance(v, list):
-                san_v, cnt = _strip_media_blobs(v)
-                out_dict[k] = san_v
-                if cnt == 0:
-                    non_text_media = sum(
-                        1
-                        for x in v
-                        if (isinstance(x, str) and len(x) > 128)
-                        or (
-                            isinstance(x, dict)
-                            and str(x.get("type") or "").strip().lower() not in ("text", "")
-                        )
-                    )
-                    media_cnt += non_text_media
-                else:
-                    media_cnt += cnt
             else:
-                san_v, cnt = _strip_media_blobs(v)
+                san_v, cnt = _strip_media_blobs(v, images=kl == "images")
                 out_dict[k] = san_v
                 media_cnt += cnt
         return out_dict, media_cnt
     if isinstance(obj, str):
-        if len(obj) > 256 and "base64," in obj:
-            cleaned, n = _DATA_URI_B64_RE.subn("<media>", obj)
-            if n > 0:
-                return cleaned, n
+        if images and _IMAGE_B64_RE.fullmatch(obj):
+            return "<media>", 1
+        if "base64," in obj:
+            return _DATA_URI_B64_RE.subn("<media>", obj)
         return obj, 0
     return obj, 0
 
@@ -246,9 +229,6 @@ def estimate_payload_size_and_tokens(payload: Any, *, strip_media: bool = True) 
         if not strip_media:
             return raw_bytes, estimate_tokens(payload)
         cleaned, media_cnt = _strip_media_blobs(payload)
-        if len(cleaned) > 1500:
-            cleaned, extra_n = _RAW_B64_BLOB_RE.subn('"<media>"', cleaned)
-            media_cnt += extra_n
         return raw_bytes, estimate_tokens(cleaned) + media_cnt * 258
     try:
         serialized_raw = json.dumps(payload, ensure_ascii=False, default=str)
@@ -261,9 +241,6 @@ def estimate_payload_size_and_tokens(payload: Any, *, strip_media: bool = True) 
             if media_cnt > 0
             else serialized_raw
         )
-        if len(serialized) > 1500:
-            serialized, extra_n = _RAW_B64_BLOB_RE.subn('"<media>"', serialized)
-            media_cnt += extra_n
         return raw_bytes, estimate_tokens(serialized) + media_cnt * 258
     except Exception:
         s = str(payload)
@@ -461,6 +438,7 @@ def _open_usage_db(state_root: Path) -> sqlite3.Connection:
         for alter_sql in (
             "ALTER TABLE mcp_tool_calls ADD COLUMN step_turn_inc INTEGER",
             "ALTER TABLE mcp_tool_calls ADD COLUMN step_context_delta INTEGER",
+            "ALTER TABLE mcp_tool_calls ADD COLUMN step_model TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE task_turns ADD COLUMN ingest_signature TEXT",
             "ALTER TABLE task_turns ADD COLUMN cc_created_at INTEGER",
             "ALTER TABLE task_sessions ADD COLUMN account_label TEXT NOT NULL DEFAULT 'MCP Local'",
@@ -737,9 +715,7 @@ def _retire_cc_switch_calls(conn: sqlite3.Connection, request_ids: List[str], se
         batch = ids[offset:offset + 400]
         markers = ",".join("?" for _ in batch)
         scope = f"""request_id IN ({markers})
-                    AND (session_id IN (?, 'mcp:default', 'chatgpt-dot')
-                         OR session_id LIKE 'mcp-sid:%'
-                         OR session_id LIKE 'chatgpt-dot:%')
+                    AND session_id = ?
                     AND request_model GLOB 'webai2pc-mcp/*' AND data_source = 'proxy'
                     AND ((provider_id='openai-official' AND provider_type='chatgpt_dot' AND app_type='codex')
                       OR (provider_id='gemini-official' AND provider_type='gemini_web' AND app_type='gemini'))"""
@@ -749,13 +725,23 @@ def _retire_cc_switch_calls(conn: sqlite3.Connection, request_ids: List[str], se
             raise sqlite3.IntegrityError("CC Switch retained a superseded WebAI2PC call")
 
 
+def _retire_replaced_cc_call(conn: sqlite3.Connection, request_id: str, session_id: str, turn_id: str) -> None:
+    # A late provisional write is safe to remove only after its replacement commits.
+    if conn.execute(
+        "SELECT 1 FROM proxy_request_logs WHERE request_id = ? AND session_id = ? "
+        "AND request_model GLOB 'webai2pc-task/*' AND data_source = 'proxy'",
+        (turn_id, session_id),
+    ).fetchone():
+        _retire_cc_switch_calls(conn, [request_id], session_id)
+
+
 def _int_or_default(value: Any, default: int) -> int:
     return default if value is None or value == "" else int(value)
 
 
 def _is_anonymous_or_transport_session(session_key: str) -> bool:
     sk = str(session_key or "").strip().lower()
-    return sk in ANONYMOUS_SESSION_KEYS or sk == "gemini-web:new" or sk.startswith("mcp-sid:")
+    return sk in ANONYMOUS_SESSION_KEYS or sk in {"gemini-web:new", "chatgpt-dot:new"} or sk.startswith("mcp-sid:")
 
 
 def record_mcp_call(
@@ -798,7 +784,7 @@ def record_mcp_call(
         schema_overhead = _int_or_default(settings.get("mcp_schema_tokens"), DEFAULT_MCP_SCHEMA_TOKENS)
         cc_db = Path(str(settings.get("cc_switch_db_path") or _default_cc_switch_db_path()))
         cc_req_id = f"webai2pc-call:{uuid.uuid4().hex[:16]}"
-        step_out = max(1, arg_tokens)
+        step_out = arg_tokens
         err_inc = 1 if is_error else 0
 
         with _DB_LOCK:
@@ -808,14 +794,20 @@ def record_mcp_call(
                 row = conn.execute(
                     "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
                 ).fetchone()
-                model_used = str(row["model"] or default_model) if row is not None else default_model
                 is_anon_bucket = _is_anonymous_or_transport_session(session_key)
+                if row is not None and not is_anon_bucket and row["source"] != "mcp_only":
+                    model_used = str(row["model"] or default_model)
+                else:
+                    model_used = default_model
                 ctx_cap = ANONYMOUS_MAX_CONTEXT_TOKENS if is_anon_bucket else MAX_CONTEXT_TOKENS
                 call_duration_sec = max(0.0, float(duration_ms or 0.0)) / 1000.0
                 call_start_ts = max(0.0, now - call_duration_sec)
 
-                step_reasoning = 0
-                if row is None:
+                if is_anon_bucket:
+                    # A transport/bucket is not a conversation. Count only the observed payload.
+                    step_uncached_in, step_cache_read, new_ctx = result_tokens, 0, 0
+                    turn_inc = int(row is None or call_start_ts - float(row["updated_at"] or 0) > PARALLEL_BURST_WINDOW_SEC)
+                elif row is None:
                     step_uncached_in = sys_overhead + schema_overhead + result_tokens
                     step_cache_read = 0
                     new_ctx = min(ctx_cap, step_uncached_in + arg_tokens)
@@ -824,11 +816,6 @@ def record_mcp_call(
                     prev_ctx = min(ctx_cap, int(row["cumulative_context_tokens"] or 0))
                     prev_ts = float(row["updated_at"] or 0.0)
                     effective_dt = max(0.0, call_start_ts - prev_ts)
-
-                    # Reset anonymous shared buckets (mcp:default / chatgpt-dot / mcp-sid:*) after idle gaps
-                    # so separate chats never snowball stale context into full-price uncached input.
-                    if is_anon_bucket and effective_dt > ANONYMOUS_SESSION_IDLE_RESET_SEC:
-                        prev_ctx = 0
 
                     if prev_ctx == 0:
                         step_cache_read = 0
@@ -852,19 +839,6 @@ def record_mcp_call(
                         new_ctx = min(ctx_cap, prev_ctx + result_tokens + arg_tokens)
                         turn_inc = 1
 
-                    # Pure-MCP fallback: estimate implicit thinking/reasoning output tokens across
-                    # active inter-step pauses (superseded automatically if browser turn telemetry arrives).
-                    if (
-                        turn_inc == 1
-                        and (sys_overhead > 0 or schema_overhead > 0)
-                        and MCP_IMPLICIT_REASONING_MIN_DT_SEC <= effective_dt <= MCP_IMPLICIT_REASONING_MAX_DT_SEC
-                    ):
-                        step_reasoning = min(
-                            MCP_IMPLICIT_REASONING_CAP_TOKENS,
-                            max(0, int(round((effective_dt - 1.5) * MCP_IMPLICIT_REASONING_TOK_PER_SEC))),
-                        )
-
-                step_out = max(1, arg_tokens + step_reasoning)
                 pricing_model, _, _, _, step_cost = _compute_cost_usd(
                     cc_db, model_used, settings, step_uncached_in, step_out, step_cache_read
                 )
@@ -878,8 +852,8 @@ def record_mcp_call(
                         arg_bytes, arg_tokens, result_bytes, result_tokens,
                         is_error, duration_ms, ingested_turn_id,
                         step_input_tokens, step_cache_read_tokens, step_output_tokens,
-                        step_cost_usd, cc_request_id, cc_switch_synced, step_turn_inc, step_context_delta
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+                        step_cost_usd, cc_request_id, cc_switch_synced, step_turn_inc, step_context_delta, step_model
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         now,
@@ -901,6 +875,7 @@ def record_mcp_call(
                         1 if synced else 0,
                         turn_inc,
                         new_ctx - (int(row["cumulative_context_tokens"]) if row is not None else 0),
+                        model_used,
                     ),
                 )
 
@@ -941,7 +916,8 @@ def record_mcp_call(
                     conn.execute(
                         """
                         UPDATE task_sessions
-                        SET turn_count = turn_count + ?,
+                        SET model = ?,
+                            turn_count = turn_count + ?,
                             mcp_call_count = mcp_call_count + 1,
                             error_count = error_count + ?,
                             input_tokens = ?,
@@ -958,6 +934,7 @@ def record_mcp_call(
                         WHERE session_key = ?
                         """,
                         (
+                            model_used,
                             turn_inc,
                             err_inc,
                             tot_in,
@@ -1010,7 +987,7 @@ def record_mcp_call(
                         settings=settings,
                     )
                     if synced:
-                        retire_raced = False
+                        replaced_by = ""
                         with _DB_LOCK:
                             c_upd = _open_usage_db(state_root)
                             try:
@@ -1019,9 +996,9 @@ def record_mcp_call(
                                     "SELECT id, ingested_turn_id, step_cost_usd FROM mcp_tool_calls WHERE cc_request_id = ?",
                                     (cc_req_id,),
                                 ).fetchone()
-                                if r_now is None or str(r_now["ingested_turn_id"] or ""):
-                                    retire_raced = True
-                                else:
+                                if r_now is not None:
+                                    replaced_by = str(r_now["ingested_turn_id"] or "")
+                                if r_now is not None and not replaced_by:
                                     cost_delta = _parse_decimal(synced_cost) - _parse_decimal(r_now["step_cost_usd"])
                                     c_upd.execute(
                                         "UPDATE mcp_tool_calls SET cc_switch_synced = 1, step_cost_usd = ? WHERE id = ?",
@@ -1040,11 +1017,11 @@ def record_mcp_call(
                                 c_upd.commit()
                             finally:
                                 c_upd.close()
-                        if retire_raced:
+                        if replaced_by:
                             try:
                                 with closing(sqlite3.connect(str(cc_db), timeout=3.0)) as ext_conn:
                                     with ext_conn:
-                                        _retire_cc_switch_calls(ext_conn, [cc_req_id], session_key)
+                                        _retire_replaced_cc_call(ext_conn, cc_req_id, session_key, replaced_by)
                             except Exception:
                                 pass
     except Exception:
@@ -1184,30 +1161,21 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
                         return receipt
                     existing_wait_receipt = receipt
                     raise _WaitForExistingSync()
-            is_dot_turn = _is_chatgpt_dot_identifier(session_key) or _is_chatgpt_dot_identifier(model)
-            anon_fallback = "chatgpt-dot" if is_dot_turn else "mcp:default"
-            transport_like = "chatgpt-dot:%" if is_dot_turn else "mcp-sid:%"
-            mcp_rows = conn.execute(
-                """
-                SELECT * FROM mcp_tool_calls
-                WHERE ingested_turn_id = ''
-                  AND ts >= ? AND ts <= ?
-                  AND (session_key = ? OR session_key = ? OR session_key LIKE ?)
-                ORDER BY ts ASC
-                """,
-                (turn_start - 3.0, turn_end + 3.0, session_key, anon_fallback, transport_like),
+            is_anon_turn = _is_anonymous_or_transport_session(session_key)
+            # Time proximity limits an exact match; it cannot establish ownership by itself.
+            mcp_rows = [] if is_anon_turn else conn.execute(
+                "SELECT * FROM mcp_tool_calls WHERE ingested_turn_id = '' AND session_key = ? "
+                "AND ts >= ? AND ts <= ? ORDER BY ts ASC",
+                (session_key, turn_start - 3.0, turn_end + 3.0),
             ).fetchall()
 
             _remove_provisional_steps(conn, mcp_rows)
             prev_row = conn.execute(
                 "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
             ).fetchone()
-            is_anon_turn = _is_anonymous_or_transport_session(session_key)
             turn_ctx_cap = ANONYMOUS_MAX_CONTEXT_TOKENS if is_anon_turn else MAX_CONTEXT_TOKENS
-            prev_ctx = min(turn_ctx_cap, int(prev_row["cumulative_context_tokens"] or 0)) if prev_row else 0
+            prev_ctx = min(turn_ctx_cap, int(prev_row["cumulative_context_tokens"] or 0)) if prev_row and not is_anon_turn else 0
             prev_ts = float(prev_row["updated_at"] or 0.0) if prev_row else 0.0
-            if is_anon_turn and prev_ctx > 0 and (turn_start - prev_ts) > ANONYMOUS_SESSION_IDLE_RESET_SEC:
-                prev_ctx = 0
 
             running_ctx = prev_ctx if prev_ctx > 0 else (sys_overhead + schema_overhead)
             fresh_user = max(1, prompt_tokens + attachment_tokens)
@@ -1230,7 +1198,7 @@ def ingest_browser_turn(state_root: Path, payload: Dict[str, Any]) -> Dict[str, 
             prev_step_ts: float = turn_start
             for r in mcp_rows:
                 mcp_ids.append(int(r["id"]))
-                if int(r["cc_switch_synced"] or 0) and str(r["cc_request_id"] or "").strip():
+                if str(r["cc_request_id"] or "").strip():
                     provisional_cc_ids.append(str(r["cc_request_id"]).strip())
                 a_tok = int(r["arg_tokens"] or 0)
                 r_tok = int(r["result_tokens"] or 0)
@@ -1484,28 +1452,25 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
         return {"ok": False, "synced_count": 0, "error": f"未找到 CC Switch 数据库：{cc_db}"}
 
     synced_count = 0
-    default_model = str(settings.get("default_model") or DEFAULT_MODEL)
-    sess_models: Dict[str, str] = {}
     call_rows: List[Dict[str, Any]] = []
     pending: List[Dict[str, Any]] = []
     staged: Dict[str, List[str]] = {}
     with _DB_LOCK:
         conn = _open_usage_db(state_root)
         try:
-            sess_models = {
-                str(r["session_key"]): str(r["model"] or default_model)
-                for r in conn.execute("SELECT session_key, model FROM task_sessions").fetchall()
-            }
+            unknown_models = conn.execute(
+                "SELECT COUNT(*) FROM mcp_tool_calls WHERE cc_switch_synced = 0 "
+                "AND ingested_turn_id = '' AND step_model = ''"
+            ).fetchone()[0]
             call_rows = [
                 dict(r)
                 for r in conn.execute(
                     """
                     SELECT id, ts, session_key, tool_name, base_name,
-                           arg_tokens, result_tokens, is_error, duration_ms,
-                           step_input_tokens, step_cache_read_tokens, step_output_tokens,
-                           cc_request_id
+                           is_error, duration_ms, step_input_tokens, step_cache_read_tokens, step_output_tokens,
+                           cc_request_id, step_model
                     FROM mcp_tool_calls
-                    WHERE cc_switch_synced = 0 AND ingested_turn_id = ''
+                    WHERE cc_switch_synced = 0 AND ingested_turn_id = '' AND step_model != ''
                     ORDER BY ts ASC
                     LIMIT 500
                     """
@@ -1522,7 +1487,7 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
                 markers = ",".join("?" for _ in ids)
                 for rid, cid in conn.execute(
                     f"""SELECT ingested_turn_id, cc_request_id FROM mcp_tool_calls
-                        WHERE ingested_turn_id IN ({markers}) AND cc_switch_synced=1""",
+                        WHERE ingested_turn_id IN ({markers})""",
                     ids,
                 ):
                     if cid:
@@ -1558,11 +1523,11 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
                 synced_count += 1
         for row in call_rows:
             sid = str(row["session_key"])
-            model = sess_models.get(sid, default_model)
+            model = str(row["step_model"])
             req_id = str(row["cc_request_id"] or "").strip() or f"webai2pc-call:{row['id']}:{int(row['ts'] or time.time())}"
-            in_tok = int(row["step_input_tokens"] or 0) or max(1, int(row["result_tokens"] or 0))
+            in_tok = int(row["step_input_tokens"] or 0)
             cr_tok = int(row["step_cache_read_tokens"] or 0)
-            out_tok = int(row["step_output_tokens"] or 0) or max(1, int(row["arg_tokens"] or 0))
+            out_tok = int(row["step_output_tokens"] or 0)
             ok, _pm, cost_s = _sync_record_to_cc_switch(
                 cc_db,
                 request_id=req_id,
@@ -1583,6 +1548,7 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
                 touched_sessions.add(sid)
                 synced_calls.append((int(row["id"]), req_id, cost_s))
 
+    raced_calls: List[Tuple[str, str, str]] = []
     if synced_turn_ids or synced_calls:
         with _DB_LOCK:
             conn = _open_usage_db(state_root)
@@ -1591,10 +1557,17 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
                 for tid in synced_turn_ids:
                     conn.execute("UPDATE task_turns SET cc_switch_synced=1 WHERE id=?", (tid,))
                 for cid, req_id, cost_s in synced_calls:
-                    conn.execute(
+                    updated = conn.execute(
                         "UPDATE mcp_tool_calls SET cc_switch_synced = 1, cc_request_id = ?, step_cost_usd = ? WHERE id = ? AND ingested_turn_id = ''",
                         (req_id, cost_s, cid),
                     )
+                    if not updated.rowcount:
+                        adopted = conn.execute(
+                            "SELECT session_key, ingested_turn_id FROM mcp_tool_calls WHERE id = ?",
+                            (cid,),
+                        ).fetchone()
+                        if adopted is not None and adopted["ingested_turn_id"]:
+                            raced_calls.append((req_id, adopted["session_key"], adopted["ingested_turn_id"]))
                 for sid in touched_sessions:
                     conn.execute(
                         "UPDATE task_sessions SET cc_switch_synced = 1 WHERE session_key = ?",
@@ -1603,10 +1576,19 @@ def sync_unsynced_mcp_sessions_to_cc_switch(state_root: Path) -> Dict[str, Any]:
                 conn.commit()
             finally:
                 conn.close()
+    if raced_calls:
+        try:
+            with _CC_SYNC_LOCK, closing(sqlite3.connect(str(cc_db), timeout=5.0)) as dest, dest:
+                for req_id, sid, turn_id in raced_calls:
+                    _retire_replaced_cc_call(dest, req_id, sid, turn_id)
+        except sqlite3.Error:
+            return {"ok": False, "synced_count": synced_count, "error": "部分重复的临时记录未能清理。"}
     failed_count = len(pending) + len(call_rows) - synced_count
-    if failed_count:
-        return {"ok": False, "synced_count": synced_count,
-                "error": f"{failed_count} 条记录未同步，已保留以供重试。"}
+    if failed_count or unknown_models:
+        error = f"{failed_count + unknown_models} 条记录未同步，已保留。"
+        if unknown_models:
+            error += f"其中 {unknown_models} 条旧记录没有模型快照，未重新估价。"
+        return {"ok": False, "synced_count": synced_count, "error": error}
     return {"ok": True, "synced_count": synced_count}
 
 
@@ -1655,11 +1637,12 @@ def _inspect_cc_switch_status(cc_db: Path) -> Dict[str, Any]:
     return info
 
 
-def _range_cutoff_ts(range_key: str) -> float:
+def _range_cutoff_ts(range_key: str, now: Optional[float] = None) -> float:
     rk = str(range_key or "all").strip().lower()
-    now = time.time()
+    now = time.time() if now is None else now
     if rk == "today":
-        return now - 86400.0
+        local = time.localtime(now)
+        return time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1))
     if rk == "7d":
         return now - 7 * 86400.0
     if rk == "14d":
@@ -1685,8 +1668,9 @@ def get_usage_overview(
     settings = get_usage_settings(state_root)
     cc_db = Path(str(settings.get("cc_switch_db_path") or _default_cc_switch_db_path()))
     cc_info = _inspect_cc_switch_status(cc_db)
-    cutoff = _range_cutoff_ts(range_key)
-    day_start = time.time() - 86400.0
+    now = time.time()
+    cutoff = _range_cutoff_ts(range_key, now)
+    day_start = _range_cutoff_ts("today", now)
     q_low = str(query or "").strip().lower()
     acc_f = str(account_filter or "").strip()
     mod_f = str(model_filter or "").strip()
@@ -1714,7 +1698,7 @@ def get_usage_overview(
                 dict(r)
                 for r in conn.execute(
                     """
-                    SELECT c.*, t.cc_switch_synced AS turn_cc_switch_synced
+                    SELECT c.*, t.cc_switch_synced AS turn_cc_switch_synced, t.model AS turn_model
                     FROM mcp_tool_calls AS c
                     LEFT JOIN task_turns AS t ON t.request_id = c.ingested_turn_id
                     WHERE c.ts >= ? ORDER BY c.ts DESC
@@ -1727,7 +1711,11 @@ def get_usage_overview(
 
     # Collect filter dropdown options before applying filters
     opt_accounts = sorted({str(s.get("account_label") or "MCP Local") for s in all_sessions})
-    opt_models = sorted({str(s.get("model") or DEFAULT_MODEL) for s in all_sessions})
+    opt_models = sorted(
+        {str(t["model"]) for t in all_turns if t.get("model")}
+        | {str(c.get("turn_model") or c["step_model"]) for c in all_calls
+           if c.get("turn_model") or c.get("step_model")}
+    )
     opt_sources = sorted({str(s.get("source") or "mcp_only") for s in all_sessions})
 
     def _match_item(acc: str, mod: str, src: str, is_err: bool, extra_text: str = "") -> bool:
@@ -1746,17 +1734,6 @@ def get_usage_overview(
             if q_low not in hay:
                 return False
         return True
-
-    filtered_sessions = [
-        s for s in all_sessions
-        if _match_item(
-            str(s.get("account_label") or "MCP Local"),
-            str(s.get("model") or DEFAULT_MODEL),
-            str(s.get("source") or "mcp_only"),
-            int(s.get("error_count") or 0) > 0,
-            str(s.get("session_key") or ""),
-        )
-    ]
 
     # Build unified realtime feed: task turns and MCP calls (including merged calls).
     realtime_rows: List[Dict[str, Any]] = []
@@ -1792,7 +1769,7 @@ def get_usage_overview(
     for c in all_calls:
         s_meta = sess_map.get(str(c.get("session_key") or ""), {})
         acc = str(s_meta.get("account_label") or "MCP Local")
-        mod = str(s_meta.get("model") or DEFAULT_MODEL)
+        mod = str(c.get("turn_model") or c.get("step_model") or "")
         src = str(s_meta.get("source") or "mcp_only")
         is_err = bool(c.get("is_error"))
         if _match_item(acc, mod, src, is_err, f"{c.get('base_name','')} {c.get('session_key','')}"):
@@ -1829,6 +1806,8 @@ def get_usage_overview(
                 }
             )
     realtime_rows.sort(key=lambda x: x["ts"], reverse=True)
+    matched_sessions = {r["session_key"] for r in realtime_rows}
+    filtered_sessions = [s for s in all_sessions if s["session_key"] in matched_sessions]
 
     # Aggregate exact CPA KPIs over the selected time range (turns + uningested MCP calls, no double-count)
     tot_in = 0
@@ -1956,7 +1935,7 @@ def get_usage_overview(
     for c in all_calls:
         s_meta = sess_map.get(str(c.get("session_key") or ""), {})
         acc = str(s_meta.get("account_label") or "MCP Local")
-        mod = str(s_meta.get("model") or DEFAULT_MODEL)
+        mod = str(c.get("turn_model") or c.get("step_model") or "")
         src = str(s_meta.get("source") or "mcp_only")
         if not _match_item(acc, mod, src, bool(c.get("is_error")), str(c.get("base_name") or "")):
             continue
@@ -1998,7 +1977,7 @@ def get_usage_overview(
             "sources": opt_sources,
         },
         "summary": {
-            "session_count": len(filtered_sessions),
+            "session_count": len(matched_sessions),
             "account_count": len(accounts_list),
             "turn_count": tot_turns,
             "mcp_call_count": tot_mcp_calls,
@@ -2088,6 +2067,7 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     [/flash|fast|快速/i, 'gemini-4-hydrogen']
   ];
   var CHATGPT_MODEL_MAP = [
+    [/6\.3[\s-]*astra/i, 'gpt-6.3-astra'],
     [/6\.2[\s-]*astra/i, 'gpt-6.2-astra'],
     [/6\.2[\s-]*sol/i, 'gpt-6.2-sol'],
     [/6[\s-]*astra/i, 'gpt-6-astra'],
@@ -2157,7 +2137,7 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
         for (var ci = 0; ci < CHATGPT_MODEL_MAP.length; ci++) {
           if (CHATGPT_MODEL_MAP[ci][0].test(ctxt)) return CHATGPT_MODEL_MAP[ci][1];
         }
-        return 'gpt-6.2-astra';
+        return 'gpt-6.3-astra';
       }
       var el = document.querySelector('bard-mode-switcher button, [data-test-id="bard-mode-menu-button"], .logo-pill-label-container');
       var txt = el ? (el.textContent || '').trim() : '';
@@ -2165,7 +2145,7 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
         if (MODEL_LABEL_MAP[i][0].test(txt)) return MODEL_LABEL_MAP[i][1];
       }
     } catch (_) {}
-    return isChatGPT ? 'gpt-6.2-astra' : 'gemini-4-neon';
+    return isChatGPT ? 'gpt-6.3-astra' : 'gemini-4-neon';
   }
 
   function getUserNodes() {
@@ -2291,9 +2271,6 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     var firstTokenMs = turn.firstTokenMs !== null ? Math.min(turn.firstTokenMs, latencyMs) : null;
     var visibleTokens = estimateTokens(visibleText);
     var thoughtTokens = stepsText ? estimateTokens(stepsText) : 0;
-    if (firstTokenMs && firstTokenMs > 5000 && thoughtTokens < 200) {
-      thoughtTokens += Math.min(24000, Math.round(((firstTokenMs - 2000) / 1000) * 55));
-    }
     var isErr = /something went wrong|出错了|出了点问题|无法完成/i.test(visibleText.slice(0, 120));
 
     postIngest({
