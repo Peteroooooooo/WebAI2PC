@@ -7,6 +7,7 @@ code & document search (`search_nav.py`).
 Strictly depends only on Python >=3.9 stdlib and `cosmos_mcp.core.*`.
 """
 
+from collections import deque
 import contextlib
 import ctypes
 import fnmatch
@@ -233,10 +234,13 @@ def find_files(
     sort_by: str = "",
     *,
     guard: Optional[WorkspaceGuard] = None,
+    time_budget_s: float = 5.0,
+    max_scanned_entries: int = 25000,
 ) -> Dict[str, Any]:
     """
     Find files and directories by glob/substring, extension filter, entry_type, max_depth (default 8),
     and `sort_by` (`"mtime"`, `"size"`, `"name"`, `"path"`), populating `size_bytes` and `mtime` on every entry.
+    Uses breadth-first traversal with hard time and entry-scan budgets so large workspaces never stall the server.
     """
     g = _default_guard(guard)
     r_info = heal_and_resolve_path(str(path or "."), g, mode="read", must_exist=True, tool_name="find_files")
@@ -272,51 +276,110 @@ def find_files(
     scan_cap = max(cap * 50, 5000) if sb else cap
 
     pat_str = (pattern or "").strip()
+    pat_low = pat_str.lower()
     has_glob = any(ch in pat_str for ch in ("*", "?", "["))
     ext_filters = {("." + e.lstrip(".").lower()) for e in _coerce_str_list(extensions)}
     excl_globs = _coerce_str_list(excludes)
     etype = (entry_type or "any").strip().lower()
 
-    results: List[Dict[str, Any]] = []
-    visited_realpaths: Set[str] = {os.path.normcase(os.path.realpath(str(base)))}
+    # Pre-fetch guard prefix/regex rules once so directory traversal avoids per-entry realpath()/SQLite overhead.
+    read_blocked_prefixes: Tuple[str, ...] = tuple(
+        p.rstrip("\\/").lower() for p in (g._read_blocked_prefixes() or ()) if p
+    )
+    sens_regexes: List[re.Pattern[str]] = []
+    for raw_pat, _ in g._active_sensitive_path_patterns():
+        try:
+            sens_regexes.append(re.compile(raw_pat))
+        except re.error:
+            pass
+
+    def _is_dir_fast_blocked(dir_str: str) -> bool:
+        d_low = dir_str.lower()
+        for prot in read_blocked_prefixes:
+            if d_low == prot or d_low.startswith(prot + "\\") or d_low.startswith(prot + "/"):
+                return True
+        for rx in sens_regexes:
+            if rx.search(dir_str):
+                return True
+        return False
 
     def _matches(rel_posix: str, name: str, is_dir: bool) -> bool:
         if etype == "file" and is_dir:
             return False
         if etype in ("dir", "directory") and not is_dir:
             return False
-        if ext_filters and (is_dir or Path(name).suffix.lower() not in ext_filters):
-            return False
+        if ext_filters:
+            if is_dir:
+                return False
+            dot_idx = name.rfind(".")
+            ext = name[dot_idx:].lower() if dot_idx > 0 else ""
+            if ext not in ext_filters:
+                return False
         for ex in excl_globs:
             if fnmatch.fnmatch(name, ex) or fnmatch.fnmatch(rel_posix, ex):
                 return False
-        if not pat_str:
+        if not pat_low:
             return True
+        name_low = name.lower()
+        rel_low = rel_posix.lower()
         if has_glob:
-            return fnmatch.fnmatch(name.lower(), pat_str.lower()) or fnmatch.fnmatch(rel_posix.lower(), pat_str.lower())
-        return pat_str.lower() in name.lower() or pat_str.lower() in rel_posix.lower()
+            return fnmatch.fnmatch(name_low, pat_low) or fnmatch.fnmatch(rel_low, pat_low)
+        return pat_low in name_low or pat_low in rel_low
 
-    def _scan(cur_dir: Path, depth: int) -> None:
-        if len(results) >= scan_cap:
-            return
+    budget_s = max(0.5, min(30.0, float(time_budget_s or 5.0)))
+    deadline = time.monotonic() + budget_s
+    max_entries = max(1000, int(max_scanned_entries or 25000))
+    scanned_entries = 0
+    truncated_reason = ""
+
+    results: List[Dict[str, Any]] = []
+    queue: deque[Tuple[Path, str, int]] = deque([(base, "", 1)])
+
+    while queue and len(results) < scan_cap and not truncated_reason:
+        cur_dir, rel_prefix, depth = queue.popleft()
         try:
             with os.scandir(cur_dir) as it:
-                entries = sorted(list(it), key=lambda de: (not de.is_dir(follow_symlinks=False), de.name.lower()))
+                entries = list(it)
         except OSError:
-            return
+            continue
+        entries.sort(key=lambda de: (not de.is_dir(follow_symlinks=False), de.name.lower()))
+
         for de in entries:
             if len(results) >= scan_cap:
-                return
-            ep = Path(de.path)
-            if is_link_or_junction(ep):
+                break
+            scanned_entries += 1
+            if scanned_entries > max_entries:
+                truncated_reason = "max_scanned_entries_reached"
+                break
+            if (scanned_entries & 0xFF) == 0 and time.monotonic() >= deadline:
+                truncated_reason = "time_budget_exceeded"
+                break
+
+            name = de.name
+            try:
+                is_d = de.is_dir(follow_symlinks=False)
+            except OSError:
                 continue
-            is_d = de.is_dir(follow_symlinks=False)
-            if (is_d and is_noise_dir_name(de.name)) or g.check_path_access(str(ep), mode="read") is not None:
+            if is_d and is_noise_dir_name(name):
                 continue
-            rel_posix = ep.relative_to(base).as_posix()
-            if _matches(rel_posix, de.name, is_d):
+
+            ep_str = de.path
+            ep = Path(ep_str)
+            try:
+                if de.is_symlink() or (is_d and is_link_or_junction(ep)):
+                    continue
+            except OSError:
+                continue
+
+            if is_d and _is_dir_fast_blocked(ep_str):
+                continue
+
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+            if _matches(rel_posix, name, is_d):
+                if g.check_path_access(ep_str, mode="read", record_event=False) is not None:
+                    continue
                 item: Dict[str, Any] = {
-                    "name": de.name + ("/" if is_d else ""),
+                    "name": name + ("/" if is_d else ""),
                     "rel_path": rel_posix + ("/" if is_d else ""),
                     "type": "dir" if is_d else "file",
                     "size_bytes": 0,
@@ -334,17 +397,10 @@ def find_files(
                 if is_d and eff_depth == 1 and not pat_str:
                     item["child_count"] = _safe_immediate_child_count(ep)
                 results.append(item)
-            if is_d and depth < eff_depth:
-                real_k = os.path.normcase(os.path.realpath(str(ep)))
-                if real_k in visited_realpaths:
-                    continue
-                visited_realpaths.add(real_k)
-                try:
-                    _scan(ep, depth + 1)
-                finally:
-                    visited_realpaths.discard(real_k)
 
-    _scan(base, 1)
+            if is_d and depth < eff_depth:
+                queue.append((ep, rel_posix, depth + 1))
+
     if sb:
         _sort_found_entries(results, sb)
     sliced = results[:cap]
@@ -359,6 +415,10 @@ def find_files(
     if sb:
         out["sort_by"] = sb
         out["total_matched"] = len(results)
+    if truncated_reason:
+        out["truncated"] = True
+        out["truncated_reason"] = truncated_reason
+        out["scanned_entries"] = scanned_entries
     if r_info.get("healed_note"):
         out["healed_note"] = r_info["healed_note"]
     return out

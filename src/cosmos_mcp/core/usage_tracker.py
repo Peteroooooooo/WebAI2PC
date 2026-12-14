@@ -2025,7 +2025,7 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
             "// ==UserScript==\n"
             "// @name         WebAI2PC Gemini & ChatGPT Dot Usage Tracker\n"
             "// @namespace    local.webai2pc.task-usage-tracker\n"
-            "// @version      1.2.0\n"
+            "// @version      1.2.1\n"
             "// @description  Captures Gemini Task & ChatGPT Dot turns (account + TTFT/TPS + thinking) and merges with WebAI2PC MCP payloads.\n"
             "// @match        *://gemini.google.com/*\n"
             "// @match        *://chatgpt.com/*\n"
@@ -2096,8 +2096,9 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     var path = String(location.pathname || '');
     var sid = '';
     if (isChatGPT) {
+      var dm = path.match(/\/dots\/([a-zA-Z0-9_~-]+)/);
       var cm = path.match(/\/c\/([a-zA-Z0-9_-]+)/);
-      sid = cm ? ('chatgpt-dot:' + cm[1]) : 'chatgpt-dot:new';
+      sid = dm ? ('chatgpt-dot:' + dm[1].slice(-32)) : (cm ? ('chatgpt-dot:' + cm[1]) : 'chatgpt-dot:new');
     } else {
       var m = path.match(/\/app\/([a-zA-Z0-9_-]+)/);
       sid = m ? ('gemini-web:' + m[1]) : 'gemini-web:new';
@@ -2148,18 +2149,46 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     return isChatGPT ? 'gpt-6.3-astra' : 'gemini-4-neon';
   }
 
+  function isDotBotBubble(el) {
+    if (!el) return false;
+    if (el.hasAttribute('data-markdown-copy-link-urls')) return true;
+    var sid = el.getAttribute('aria-describedby');
+    if (sid) {
+      var sEl = document.getElementById(sid);
+      var sTxt = sEl ? String(sEl.textContent || '').trim().toLowerCase() : '';
+      if (sTxt && sTxt !== 'you' && sTxt !== '你') return true;
+    }
+    return false;
+  }
+
   function getUserNodes() {
-    return document.querySelectorAll(isChatGPT ? '[data-message-author-role="user"]' : 'user-query');
+    if (!isChatGPT) return document.querySelectorAll('user-query');
+    var std = document.querySelectorAll('[data-message-author-role="user"]');
+    if (std.length) return std;
+    var bodies = document.querySelectorAll('.message-body');
+    var out = [];
+    for (var i = 0; i < bodies.length; i++) {
+      if (!isDotBotBubble(bodies[i])) out.push(bodies[i]);
+    }
+    return out;
   }
 
   function getRespNodes() {
-    return document.querySelectorAll(isChatGPT ? '[data-message-author-role="assistant"]' : 'model-response');
+    if (!isChatGPT) return document.querySelectorAll('model-response');
+    var std = document.querySelectorAll('[data-message-author-role="assistant"]');
+    if (std.length) return std;
+    var bodies = document.querySelectorAll('.message-body');
+    var out = [];
+    for (var i = 0; i < bodies.length; i++) {
+      if (isDotBotBubble(bodies[i])) out.push(bodies[i]);
+    }
+    return out;
   }
 
   function extractMsgEl(respNode) {
     if (!respNode) return null;
     return isChatGPT
-      ? (respNode.querySelector('.markdown, .prose') || respNode)
+      ? (respNode.querySelector('.message-text, .markdown, .prose') || respNode)
       : (respNode.querySelector('message-content, .markdown') || respNode);
   }
 
@@ -2257,14 +2286,30 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     }
 
     var respNodes = getRespNodes();
-    var lastResp = respNodes.length ? respNodes[respNodes.length - 1] : null;
-    if (!lastResp || lastResp === turn.prevLastResp || lastResp.__webai2pcFinalized) return;
-    var msgEl = extractMsgEl(lastResp);
-    var visibleText = msgEl ? (msgEl.innerText || '').trim() : '';
-    var stepsText = extractStepsText(lastResp);
+    var freshNodes = [];
+    for (var ri = 0; ri < respNodes.length; ri++) {
+      var rn = respNodes[ri];
+      if (rn && !rn.__webai2pcFinalized && rn !== turn.prevLastResp) {
+        freshNodes.push(rn);
+      }
+    }
+    if (!freshNodes.length) return;
+    var textParts = [];
+    var stepParts = [];
+    for (var fi = 0; fi < freshNodes.length; fi++) {
+      var mEl = extractMsgEl(freshNodes[fi]);
+      var vt = mEl ? (mEl.innerText || '').trim() : '';
+      var st = extractStepsText(freshNodes[fi]);
+      if (vt) textParts.push(vt);
+      if (st) stepParts.push(st);
+    }
+    var visibleText = textParts.join('\n').trim();
+    var stepsText = stepParts.join('\n').trim();
     if (!visibleText && !stepsText) return;
-    lastResp.__webai2pcFinalized = true;
-    lastResp.__webai2pcReqId = turn.requestId;
+    for (var mi = 0; mi < freshNodes.length; mi++) {
+      freshNodes[mi].__webai2pcFinalized = true;
+      freshNodes[mi].__webai2pcReqId = turn.requestId;
+    }
 
     var nowMs = Date.now();
     var latencyMs = Math.max(100, nowMs - turn.startMs);
@@ -2321,15 +2366,39 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
     };
   }
 
+  var lastPath = String(location.pathname || '');
+  var historySeededAt = 0;
+
+  function markExistingRespsFinalized() {
+    var rNodes = getRespNodes();
+    for (var i = 0; i < rNodes.length; i++) {
+      if (rNodes[i]) rNodes[i].__webai2pcFinalized = true;
+    }
+    historySeededAt = Date.now();
+  }
+
+  function hasFreshUnfinalizedResp() {
+    var rNodes = getRespNodes();
+    var lastR = rNodes.length ? rNodes[rNodes.length - 1] : null;
+    if (!lastR || lastR.__webai2pcFinalized) return false;
+    var mEl = extractMsgEl(lastR);
+    return Boolean(mEl && (mEl.innerText || '').trim().length > 0);
+  }
+
   var obs = new MutationObserver(function () {
+    var curPath = String(location.pathname || '');
+    if (curPath !== lastPath) {
+      lastPath = curPath;
+      if (!activeTurn) markExistingRespsFinalized();
+    }
     if (isGenerating()) {
       startTurnIfNeeded();
       if (activeTurn && activeTurn.firstTokenMs === null) {
         var rNodes = getRespNodes();
         var lastR = rNodes.length ? rNodes[rNodes.length - 1] : null;
-        if (lastR && lastR !== activeTurn.prevLastResp) {
+        if (lastR && lastR !== activeTurn.prevLastResp && !lastR.__webai2pcFinalized) {
           var mEl = extractMsgEl(lastR);
-          if (mEl && (mEl.innerText || '').trim().length >= 8) {
+          if (mEl && (mEl.innerText || '').trim().length >= 2) {
             activeTurn.firstTokenMs = Math.max(50, Date.now() - activeTurn.startMs);
           }
         }
@@ -2337,11 +2406,20 @@ def build_task_tracker_script(studio_origin: str = "http://127.0.0.1:8096", *, f
       scheduleSettle();
     } else if (activeTurn) {
       scheduleSettle();
+    } else if (isChatGPT && historySeededAt > 0 && (Date.now() - historySeededAt) > 2500 && hasFreshUnfinalizedResp()) {
+      startTurnIfNeeded();
+      if (activeTurn) {
+        activeTurn.prevLastResp = null;
+        activeTurn.firstTokenMs = 100;
+      }
+      scheduleSettle();
     }
   });
 
   function boot() {
     if (!document.body) return;
+    markExistingRespsFinalized();
+    setTimeout(markExistingRespsFinalized, 1500);
     obs.observe(document.body, { childList: true, subtree: true, characterData: true });
   }
   if (document.readyState === 'loading') {
