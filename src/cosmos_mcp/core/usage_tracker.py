@@ -66,7 +66,8 @@ DEFAULT_MCP_SCHEMA_TOKENS = 4200
 CACHE_MIN_TOKENS = 1024
 CACHE_TTL_SEC = 300
 MAX_CONTEXT_TOKENS = 1000000
-ANONYMOUS_MAX_CONTEXT_TOKENS = 500000
+ANONYMOUS_MAX_CONTEXT_TOKENS = 200000
+ANONYMOUS_SESSION_IDLE_RESET_SEC = CACHE_TTL_SEC
 DEFAULT_SESSION_IDLE_RESET_SEC = 1800
 ANONYMOUS_SESSION_KEYS = frozenset({"mcp:default", "chatgpt-dot"})
 PARALLEL_BURST_WINDOW_SEC = 1.5
@@ -739,9 +740,14 @@ def _int_or_default(value: Any, default: int) -> int:
     return default if value is None or value == "" else int(value)
 
 
+def _is_anonymous_bucket(session_key: str) -> bool:
+    sk = str(session_key or "").strip().lower()
+    return sk in ANONYMOUS_SESSION_KEYS or sk in {"gemini-web:new", "chatgpt-dot:new"}
+
+
 def _is_anonymous_or_transport_session(session_key: str) -> bool:
     sk = str(session_key or "").strip().lower()
-    return sk in ANONYMOUS_SESSION_KEYS or sk in {"gemini-web:new", "chatgpt-dot:new"} or sk.startswith("mcp-sid:")
+    return _is_anonymous_bucket(sk) or sk.startswith("mcp-sid:")
 
 
 def record_mcp_call(
@@ -794,8 +800,9 @@ def record_mcp_call(
                 row = conn.execute(
                     "SELECT * FROM task_sessions WHERE session_key = ?", (session_key,)
                 ).fetchone()
-                is_anon_bucket = _is_anonymous_or_transport_session(session_key)
-                if row is not None and not is_anon_bucket and row["source"] != "mcp_only":
+                is_anon_or_transport = _is_anonymous_or_transport_session(session_key)
+                is_anon_bucket = _is_anonymous_bucket(session_key)
+                if row is not None and not is_anon_or_transport and row["source"] != "mcp_only":
                     model_used = str(row["model"] or default_model)
                 else:
                     model_used = default_model
@@ -803,11 +810,7 @@ def record_mcp_call(
                 call_duration_sec = max(0.0, float(duration_ms or 0.0)) / 1000.0
                 call_start_ts = max(0.0, now - call_duration_sec)
 
-                if is_anon_bucket:
-                    # A transport/bucket is not a conversation. Count only the observed payload.
-                    step_uncached_in, step_cache_read, new_ctx = result_tokens, 0, 0
-                    turn_inc = int(row is None or call_start_ts - float(row["updated_at"] or 0) > PARALLEL_BURST_WINDOW_SEC)
-                elif row is None:
+                if row is None:
                     step_uncached_in = sys_overhead + schema_overhead + result_tokens
                     step_cache_read = 0
                     new_ctx = min(ctx_cap, step_uncached_in + arg_tokens)
@@ -816,6 +819,11 @@ def record_mcp_call(
                     prev_ctx = min(ctx_cap, int(row["cumulative_context_tokens"] or 0))
                     prev_ts = float(row["updated_at"] or 0.0)
                     effective_dt = max(0.0, call_start_ts - prev_ts)
+
+                    # Reset shared anonymous buckets after idle gaps (>= cache TTL) so separate
+                    # chats never snowball stale context into full-price uncached input.
+                    if is_anon_bucket and effective_dt > ANONYMOUS_SESSION_IDLE_RESET_SEC:
+                        prev_ctx = 0
 
                     if prev_ctx == 0:
                         step_cache_read = 0

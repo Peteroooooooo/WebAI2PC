@@ -529,26 +529,72 @@ def test_legacy_pending_step_columns_and_concurrent_retry(tmp_path: Path) -> Non
         assert db.execute("SELECT COUNT(*) FROM task_turns").fetchone() == (2,)
 
 
-def test_anonymous_mcp_counts_only_payloads_and_uses_start_time_for_bursts(tmp_path: Path) -> None:
+def test_anonymous_mcp_estimates_context_with_idle_reset_bursts_and_cap(tmp_path: Path) -> None:
     cc = tmp_path / "cc.db"
     _create_mock_cc_switch_db(cc)
     save_usage_settings(tmp_path, {"cc_switch_db_path": str(cc), "cc_switch_sync_enabled": True})
-    # Call 2 starts one second after call 1 completes but runs for twelve seconds.
+    # Call 2 starts one second after call 1 completes (burst), call 3 hits cache (<300s),
+    # and call 4 arrives after >300s idle gap and resets context instead of full-price re-billing.
     for ts, duration in [(1000, 500), (1013, 12000), (1075, 2000), (2950, 1000)]:
         record_mcp_call(tmp_path, tool_name="read", base_name="read", client_platform="ChatGPT",
                         args={"file": "a.py"}, result="abc " * 100, recorded_ts=ts, duration_ms=duration)
 
     with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
-        rows = db.execute("SELECT step_turn_inc, result_tokens, arg_tokens FROM mcp_tool_calls "
-                          "WHERE session_key='chatgpt-dot' ORDER BY id").fetchall()
-    assert [inc for inc, _, _ in rows] == [1, 0, 1, 1]
+        rows = db.execute(
+            "SELECT step_turn_inc, result_tokens, arg_tokens, step_input_tokens, step_cache_read_tokens "
+            "FROM mcp_tool_calls WHERE session_key='chatgpt-dot' ORDER BY id"
+        ).fetchall()
+    assert [r[0] for r in rows] == [1, 0, 1, 1]
+    overhead = 10000 + 4200
+    res_t, arg_t = rows[0][1], rows[0][2]
+    ctx1 = overhead + res_t + arg_t
+    ctx2 = ctx1 + res_t + arg_t
+    expected_steps = [
+        (overhead + res_t, arg_t, 0),
+        (res_t, arg_t, 0),
+        (res_t, arg_t, ctx2),
+        (overhead + res_t, arg_t, 0),
+    ]
+    assert [(r[3], r[2], r[4]) for r in rows] == expected_steps
     with closing(sqlite3.connect(cc)) as db:
         charges = db.execute("SELECT input_tokens, output_tokens, cache_read_tokens "
                              "FROM proxy_request_logs ORDER BY created_at").fetchall()
-    assert charges == [(result, args, 0) for _, result, args in rows]
+    assert charges == expected_steps
     summary = get_usage_overview(tmp_path)["summary"]
-    assert summary["total_tokens"] == sum(result + args for _, result, args in rows)
-    assert summary["cache_read_tokens"] == 0
+    assert summary["cache_read_tokens"] == ctx2
+    assert summary["total_tokens"] == sum(i + o + c for i, o, c in expected_steps)
+
+    # Shared anonymous bucket context is capped at 200k tokens.
+    big_text = "word " * 120000
+    for ts in (4000, 4020, 4040):
+        record_mcp_call(tmp_path, tool_name="read", base_name="read", client_platform="ChatGPT",
+                        args={"file": "big.txt"}, result=big_text, recorded_ts=ts, duration_ms=100)
+    with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
+        capped_ctx, = db.execute(
+            "SELECT cumulative_context_tokens FROM task_sessions WHERE session_key='chatgpt-dot'"
+        ).fetchone()
+    assert capped_ctx == 200000
+
+
+def test_mcp_transport_session_tracks_context_independently(tmp_path: Path) -> None:
+    save_usage_settings(tmp_path, {"cc_switch_db_path": str(tmp_path / "offline.db"), "cc_switch_sync_enabled": False})
+    record_mcp_call(tmp_path, tool_name="read", base_name="read", session_hint="mcp-sid:win-a",
+                    client_platform="OpenAI", args={"file": "file_a.txt"}, result="alpha " * 200, recorded_ts=1000)
+    record_mcp_call(tmp_path, tool_name="read", base_name="read", session_hint="mcp-sid:win-b",
+                    client_platform="OpenAI", args={"file": "file_b.txt"}, result="beta " * 200, recorded_ts=1010)
+    record_mcp_call(tmp_path, tool_name="read", base_name="read", session_hint="mcp-sid:win-a",
+                    client_platform="OpenAI", args={"file": "file_c.txt"}, result="gamma " * 200, recorded_ts=1020)
+    with closing(sqlite3.connect(tmp_path / "usage_tracker.sqlite3")) as db:
+        a_rows = db.execute(
+            "SELECT step_input_tokens, step_cache_read_tokens FROM mcp_tool_calls "
+            "WHERE session_key='mcp-sid:win-a' ORDER BY id"
+        ).fetchall()
+        b_rows = db.execute(
+            "SELECT step_input_tokens, step_cache_read_tokens FROM mcp_tool_calls "
+            "WHERE session_key='mcp-sid:win-b' ORDER BY id"
+        ).fetchall()
+    assert a_rows[0][1] == 0 and a_rows[1][1] > 14200
+    assert b_rows[0][1] == 0 and b_rows[0][0] > 14200
 
 
 def test_overlapping_turns_only_claim_explicit_session_matches(tmp_path: Path) -> None:
